@@ -25,6 +25,8 @@ var _log: RichTextLabel
 var _log_version := -1
 var _speed_buttons: Array[Button] = []
 var _speed := 1
+var _saved_total := 0.0
+var _co2_total := 0.0
 var _paused := false
 var _urgent_cb: CheckBox
 var _recall_btn: Button
@@ -355,6 +357,20 @@ func _on_trip_finished(s: Dictionary) -> void:
         t += "Оптимізація маршруту зекономила:  [b][color=#7ee081]%d кл. (%d%%)[/color][/b]\n" % [saved, roundi(100.0 * saved / maxf(1.0, s["naive"]))]
     t += "Перепланувань у дорозі:  [b]%d[/b]\n" % s["replans"]
     t += "Витрачено заряду:  [b]%.0f%%[/b]" % s["battery_used"]
+
+    if int(s["delivered"]) > 0:
+        var e: Dictionary = Economics.compare(int(s["cells"]), int(s["delivered"]), float(s["battery_used"]))
+        _saved_total += float(e["saved"])
+        _co2_total += float(e["car_co2"])
+        t += "\n\n[color=#4cc9f0][b]Робот проти кур'єра на авто[/b][/color]  [color=#8a93a6](оцінка для %.1f км)[/color]\n" % e["km"]
+        t += "[table=3]"
+        t += "[cell][color=#8a93a6]        [/color][/cell][cell][b]  Робот  [/b][/cell][cell][b]  Кур'єр  [/b][/cell]"
+        t += "[cell]Час[/cell][cell]  %.0f хв[/cell][cell]  %.0f хв[/cell]" % [e["robot_min"], e["car_min"]]
+        t += "[cell]Вартість[/cell][cell][color=#7ee081]  %.0f грн[/color][/cell][cell]  %.0f грн[/cell]" % [e["robot_cost"], e["car_cost"]]
+        t += "[cell]CO2  [/cell][cell][color=#7ee081]  0 кг[/color][/cell][cell]  %.1f кг[/cell]" % e["car_co2"]
+        t += "[/table]\n"
+        var ratio: float = float(e["car_cost"]) / maxf(0.01, float(e["robot_cost"]))
+        t += "Робот повільніший, але [b][color=#7ee081]у %.0f раз дешевший[/color][/b], не забруднює повітря\nі може працювати цілодобово, а люди займаються складнішою роботою." % ratio
     if main.has_method("is_auto_mode") and main.is_auto_mode():
         return
     _show_modal(t, "Добре")
@@ -464,8 +480,9 @@ func _process(_delta: float) -> void:
         _plan_label.text = ""
 
     var avg := robot.delivery_time_sum / robot.delivered_total if robot.delivered_total > 0 else 0.0
+    var eco := "\nЕкономія проти кур'єра на авто: %.0f грн, CO2: %.1f кг" % [_saved_total, _co2_total] if _saved_total > 0.0 else ""
     _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %d кл.\nПерепланувань: %d   Світлофорів: %d   Підзарядок: %d" % [
-        robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total, robot.replans, robot.red_stops, robot.charge_stops]
+        robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total, robot.replans, robot.red_stops, robot.charge_stops] + eco
 
     if _msg_time > 0.0:
         _msg_time -= real_delta

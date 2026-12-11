@@ -542,7 +542,7 @@ func _finish_trip() -> void:
         "planned": int(_trip_plan.get("length", 0)),
         "naive": int(_trip_plan.get("naive", 0)),
         "time": _trip_time,
-        "battery_used": _trip_battery_start - battery,
+        "battery_used": _trip_cells * drain_per_cell,   # спожито енергії (з урахуванням підзарядок)
         "replans": replans - _trip_replans,
         "recalled": _recalled,
     })
