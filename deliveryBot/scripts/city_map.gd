@@ -1,113 +1,154 @@
 class_name CityMap
 extends Node2D
-## Місто-сітка: дороги, квартали з будинками, парки, база робота, дорожні роботи.
-## Дороги проходять по кожній третій клітинці, між ними квартали 2×2.
+## Карта реального міста (фрагмент центру Вінниці) з даних OpenStreetMap.
+## Для логіки місто — сітка клітинок (дороги, будинки), для краси — справжні
+## лінії вулиць, контури будинків, парки й річка. Дані готує tools/build_city.py.
 
-signal house_clicked(house: House, quick: bool)
+signal house_clicked(house: House, mode: int)   # mode: 0 — обрати, 1 — додати/прибрати з вибору, 2 — одразу завантажити
 
-const CELL := 40
-const H_STREETS: Array[String] = ["Садова", "Шевченка", "Лесі Українки", "Франка", "Соборна", "Липова", "Миру", "Козацька"]
-const V_STREETS: Array[String] = ["Київська", "Квітнева", "Паркова", "Шкільна", "Зелена", "Ринкова", "Вишнева", "Лугова", "Сонячна", "Річкова", "Тиха", "Кленова"]
-const ROOF_COLORS: Array[Color] = [
-    Color("#c0603f"), Color("#d8a24a"), Color("#8e5a9b"), Color("#4f8a8b"),
-    Color("#b5455b"), Color("#6b8e4e"), Color("#cf7b54"), Color("#5c7aa8"),
-]
+const CELL := 16
+const MAP_FILE := "res://data/vinnytsia.json"
+const KIND_COLORS := {
+    "apartments": Color("#c98b6b"), "residential": Color("#c98b6b"), "dormitory": Color("#c98b6b"),
+    "house": Color("#d9a066"), "detached": Color("#d9a066"), "semidetached_house": Color("#d9a066"), "terrace": Color("#d9a066"),
+    "retail": Color("#b97aa8"), "commercial": Color("#b97aa8"), "office": Color("#8b8fc9"),
+    "hotel": Color("#7fb0c9"), "civic": Color("#9fa86b"), "public": Color("#9fa86b"),
+}
+const DEFAULT_HOUSE_COLOR := Color("#cf9a76")
 
-var blocks_x := 9
-var blocks_y := 6
 var W := 0
 var H := 0
-var base_block := Vector2i.ZERO
+var meters_per_cell := 20.0
+var city_name := ""
+var attribution := ""
 var base_cell := Vector2i.ZERO
-var parks := {}                 # Vector2i(блок) -> true
 var houses: Array[House] = []
 var house_by_cell := {}         # Vector2i -> House
 var road_cells: Array[Vector2i] = []
+var _road := {}                 # Vector2i -> [ранг, індекс вулиці, індекс найближчої вулиці]
+var _streets: Array[String] = []
+var _road_lines: Array = []     # [ранг, PackedVector2Array]
+var _labels: Array = []
+var _other_buildings: Array[PackedVector2Array] = []
+var _base_polygon := PackedVector2Array()
+var _green: Array[PackedVector2Array] = []
+var _water: Array[PackedVector2Array] = []
 
 ## Дорожні роботи: клітинка -> секунд до завершення (-1 = поставив гравець, безстроково).
 var roadworks := {}
 var random_roadworks := true
-var max_random_roadworks := 3
+var max_random_roadworks := 5
 var _rw_timer := 6.0
 
 ## Хто зараз займає клітинку дороги: клітинка -> id ("robot" або "a12").
 var occupied := {}
 
-## Світлофори на частині перехресть: клітинка -> зсув фази (с).
-## Фаза: половину періоду зелене по горизонталі, половину — по вертикалі.
+## Світлофори на перехрестях реальних вулиць: клітинка -> зсув фази (с).
 var lights := {}
 var traffic_lights := true
 const LIGHT_PERIOD := 9.0
 var _light_t := 0.0
 
-var selected_house: House = null
+var selected_houses: Array[House] = []
 var hover_cell := Vector2i(-1, -1)
 var robot: Node = null          # Robot, для малювання маркерів замовлень
 var _flash := {}                # House.id -> секунд показувати «доставлено»
 var _font: Font
+var _static: Node2D
 var _overlay: Node2D
 
 
 func _ready() -> void:
     _font = ThemeDB.fallback_font
+    # нерухомий шар (вулиці, будинки) малюється один раз
+    _static = Node2D.new()
+    _static.show_behind_parent = true
+    add_child(_static)
+    _static.draw.connect(_draw_static)
     _overlay = Node2D.new()
     _overlay.z_index = 10
     add_child(_overlay)
     _overlay.draw.connect(_draw_overlay)
 
 
-# ---------------------------------------------------------------- генерація
+# ---------------------------------------------------------------- завантаження
 
-func generate(seed_value: int) -> void:
-    var rng := RandomNumberGenerator.new()
-    rng.seed = seed_value
-    W = blocks_x * 3 + 1
-    H = blocks_y * 3 + 1
-    base_block = Vector2i(int(blocks_x * 0.5), int(blocks_y * 0.5))
-    base_cell = Vector2i(base_block.x * 3 + 1, base_block.y * 3)
+func load_city(path := MAP_FILE) -> void:
+    var text := FileAccess.get_file_as_string(path)
+    var data: Dictionary = JSON.parse_string(text)
+    W = data["w"]
+    H = data["h"]
+    meters_per_cell = data["meters_per_cell"]
+    city_name = data["name"]
+    attribution = data["attribution"]
+    Economics.meters_per_cell = meters_per_cell
+    _streets.assign(data["streets"])
 
     road_cells.clear()
-    for y in H:
-        for x in W:
-            if is_road(Vector2i(x, y)):
-                road_cells.append(Vector2i(x, y))
+    _road.clear()
+    for r in data["road"]:
+        var c := Vector2i(int(r[0]), int(r[1]))
+        _road[c] = [int(r[2]), int(r[3]), int(r[4])]
+        road_cells.append(c)
 
-    # світлофори — окремий генератор, щоб не змінювати розташування будинків
-    lights.clear()
-    var lrng := RandomNumberGenerator.new()
-    lrng.seed = seed_value * 31 + 5
-    for c in road_cells:
-        if c.x % 3 == 0 and c.y % 3 == 0 and c.x > 0 and c.y > 0 and c.x < W - 1 and c.y < H - 1:
-            if not near_base(c, 3) and lrng.randf() < 0.35:
-                lights[c] = lrng.randf() * LIGHT_PERIOD
+    _road_lines.clear()
+    for l in data["road_lines"]:
+        _road_lines.append([int(l["rank"]), _pts(l["pts"])])
+    _labels = data.get("labels", [])
+    _green.clear()
+    for p in data["green"]:
+        _green.append(_pts(p))
+    _water.clear()
+    for p in data["water"]:
+        _water.append(_pts(p))
 
-    parks.clear()
+    base_cell = Vector2i(int(data["base"]["door"][0]), int(data["base"]["door"][1]))
+
     houses.clear()
     house_by_cell.clear()
-    var counters := {}
-    for by in blocks_y:
-        for bx in blocks_x:
-            var b := Vector2i(bx, by)
-            if b == base_block:
-                continue
-            if rng.randf() < 0.12 and b.distance_to(base_block) > 1.5:
-                parks[b] = true
-                continue
-            for ly in [1, 2]:
-                for lx in [1, 2]:
-                    var c := Vector2i(bx * 3 + lx, by * 3 + ly)
-                    var door_h := Vector2i(c.x, c.y - 1) if ly == 1 else Vector2i(c.x, c.y + 1)
-                    var door_v := Vector2i(c.x - 1, c.y) if lx == 1 else Vector2i(c.x + 1, c.y)
-                    var h := House.new()
-                    h.id = houses.size()
-                    h.cell = c
-                    h.door = door_h if rng.randf() < 0.5 else door_v
-                    h.street = street_name(h.door)
-                    counters[h.street] = int(counters.get(h.street, 0)) + 1
-                    h.number = counters[h.street]
-                    h.color = ROOF_COLORS[rng.randi() % ROOF_COLORS.size()]
-                    houses.append(h)
-                    house_by_cell[c] = h
+    _other_buildings.clear()
+    for b in data["buildings"]:
+        var poly := _pts(b["poly"])
+        if b.get("base", false):
+            _base_polygon = poly
+            continue
+        if not b.has("street") or (b["cells"] as Array).is_empty():
+            _other_buildings.append(poly)
+            continue
+        var h := House.new()
+        h.id = houses.size()
+        h.polygon = poly
+        h.kind = b["kind"]
+        h.title = b.get("name", "")
+        h.street = b["street"]
+        h.number = int(b["number"])
+        h.door = Vector2i(int(b["door"][0]), int(b["door"][1]))
+        for c in b["cells"]:
+            var cc := Vector2i(int(c[0]), int(c[1]))
+            h.cells.append(cc)
+            if not house_by_cell.has(cc):
+                house_by_cell[cc] = h
+        h.cell = h.cells[0]
+        var sum := Vector2.ZERO
+        for p in poly:
+            sum += p
+        h.center = sum / maxf(1.0, poly.size())
+        h.color = KIND_COLORS.get(h.kind, DEFAULT_HOUSE_COLOR)
+        houses.append(h)
+
+    lights.clear()
+    var rng := RandomNumberGenerator.new()
+    rng.seed = 12345
+    for l in data["lights"]:
+        lights[Vector2i(int(l[0]), int(l[1]))] = rng.randf() * LIGHT_PERIOD
+    _static.queue_redraw()
+
+
+func _pts(flat: Array) -> PackedVector2Array:
+    var res := PackedVector2Array()
+    for i in range(0, flat.size() - 1, 2):
+        res.append(Vector2(flat[i], flat[i + 1]))
+    return res
 
 
 # ---------------------------------------------------------------- запити
@@ -117,7 +158,12 @@ func in_bounds(c: Vector2i) -> bool:
 
 
 func is_road(c: Vector2i) -> bool:
-    return in_bounds(c) and (c.x % 3 == 0 or c.y % 3 == 0)
+    return _road.has(c)
+
+
+## Ранг дороги: 5 — магістраль ... 1 — проїзд у двір.
+func road_rank(c: Vector2i) -> int:
+    return _road[c][0] if _road.has(c) else 0
 
 
 func has_roadworks(c: Vector2i) -> bool:
@@ -126,10 +172,10 @@ func has_roadworks(c: Vector2i) -> bool:
 
 ## Чи може робот/транспорт у принципі проїхати клітинкою (без урахування трафіку).
 func is_drivable(c: Vector2i) -> bool:
-    return is_road(c) and not roadworks.has(c)
+    return _road.has(c) and not roadworks.has(c)
 
 
-## Чи зелене світло для руху по горизонталі на перехресті c.
+## Чи зелене світло для руху «вздовж осі X» на перехресті c.
 func horizontal_green(c: Vector2i) -> bool:
     return fmod(_light_t + float(lights[c]), LIGHT_PERIOD) < LIGHT_PERIOD * 0.5
 
@@ -138,7 +184,7 @@ func horizontal_green(c: Vector2i) -> bool:
 func is_red_for(c: Vector2i, dir: Vector2i) -> bool:
     if not traffic_lights or not lights.has(c):
         return false
-    return (dir.x != 0) != horizontal_green(c)
+    return (absi(dir.x) >= absi(dir.y)) != horizontal_green(c)
 
 
 func near_base(c: Vector2i, r: int) -> bool:
@@ -153,22 +199,16 @@ func world_to_cell(p: Vector2) -> Vector2i:
     return Vector2i(floori(p.x / CELL), floori(p.y / CELL))
 
 
+## Назва вулиці для клітинки дороги (або найближчої вулиці для проїздів без назви).
 func street_name(c: Vector2i) -> String:
-    var hs := H_STREETS[int(c.y / 3.0) % H_STREETS.size()]
-    var vs := V_STREETS[int(c.x / 3.0) % V_STREETS.size()]
-    if c.y % 3 == 0 and c.x % 3 == 0:
-        return "%s / %s" % [hs, vs]
-    if c.y % 3 == 0:
-        return hs
-    return vs
-
-
-func houses_at_door(door: Vector2i) -> Array[House]:
-    var res: Array[House] = []
-    for h in houses:
-        if h.door == door:
-            res.append(h)
-    return res
+    if not _road.has(c):
+        return "?"
+    var r: Array = _road[c]
+    if int(r[1]) >= 0:
+        return _streets[int(r[1])]
+    if int(r[2]) >= 0:
+        return "проїзд біля: " + _streets[int(r[2])]
+    return "двір / проїзд"
 
 
 # ---------------------------------------------------------------- трафік / зайнятість
@@ -189,16 +229,16 @@ func is_occupied_by_other(c: Vector2i, who: String) -> bool:
 # ---------------------------------------------------------------- дорожні роботи
 
 func can_place_roadworks(c: Vector2i) -> bool:
-    return is_road(c) and not near_base(c, 1) and not occupied.has(c) and not roadworks.has(c)
+    return is_road(c) and not near_base(c, 2) and not occupied.has(c) and not roadworks.has(c)
 
 
 func toggle_roadworks(c: Vector2i) -> void:
     if roadworks.has(c):
         roadworks.erase(c)
-        GameLog.add("Перешкоду прибрано: вул. " + street_name(c))
+        GameLog.add("Перешкоду прибрано: " + street_name(c))
     elif can_place_roadworks(c):
         roadworks[c] = -1.0
-        GameLog.add("[color=#ffb347]Гравець перекрив дорогу:[/color] вул. " + street_name(c))
+        GameLog.add("[color=#ffb347]Гравець перекрив дорогу:[/color] " + street_name(c))
     elif is_road(c):
         GameLog.add("Тут не можна поставити перешкоду (зайнято або поруч із базою)")
 
@@ -212,14 +252,14 @@ func _process(delta: float) -> void:
         left -= delta
         if left <= 0.0:
             roadworks.erase(c)
-            GameLog.add("Ремонт завершено: вул. " + street_name(c))
+            GameLog.add("Ремонт завершено: " + street_name(c))
         else:
             roadworks[c] = left
 
     if random_roadworks:
         _rw_timer -= delta
         if _rw_timer <= 0.0:
-            _rw_timer = randf_range(7.0, 13.0)
+            _rw_timer = randf_range(6.0, 11.0)
             _spawn_random_roadworks()
 
     for id in _flash.keys():
@@ -240,10 +280,10 @@ func _spawn_random_roadworks() -> void:
         return
     for i in 40:
         var c := road_cells[randi() % road_cells.size()]
-        if near_base(c, 2) or not can_place_roadworks(c):
+        if near_base(c, 4) or road_rank(c) < 2 or not can_place_roadworks(c):
             continue
         roadworks[c] = randf_range(18.0, 35.0)
-        GameLog.add("[color=#ffb347]Дорожні роботи:[/color] вул. " + street_name(c))
+        GameLog.add("[color=#ffb347]Дорожні роботи:[/color] " + street_name(c))
         return
 
 
@@ -261,7 +301,12 @@ func _unhandled_input(event: InputEvent) -> void:
         if not in_bounds(c):
             return
         if event.button_index == MOUSE_BUTTON_LEFT and house_by_cell.has(c):
-            house_clicked.emit(house_by_cell[c], event.shift_pressed)
+            var mode := 0
+            if event.ctrl_pressed or event.meta_pressed:
+                mode = 1
+            elif event.shift_pressed:
+                mode = 2
+            house_clicked.emit(house_by_cell[c], mode)
             get_viewport().set_input_as_handled()
         elif event.button_index == MOUSE_BUTTON_RIGHT and is_road(c):
             toggle_roadworks(c)
@@ -270,44 +315,80 @@ func _unhandled_input(event: InputEvent) -> void:
 
 # ---------------------------------------------------------------- малювання
 
-func _draw() -> void:
-    var full := Rect2(Vector2.ZERO, Vector2(W, H) * CELL)
-    draw_rect(full, Color("#7aa95c"))
+func _draw_static() -> void:
+    _static.draw_rect(Rect2(Vector2.ZERO, Vector2(W, H) * CELL), Color("#8fb573"))
+    for p in _green:
+        _static.draw_colored_polygon(p, Color("#6fa55a"))
+    for p in _water:
+        _static.draw_colored_polygon(p, Color("#5b9bd5"))
 
-    # дороги
-    var road_col := Color("#474c56")
-    var line_col := Color(0.9, 0.88, 0.7, 0.55)
-    for c in road_cells:
-        var r := Rect2(Vector2(c) * CELL, Vector2(CELL, CELL))
-        draw_rect(r, road_col)
-        var ctr := cell_center(c)
-        var horiz := c.y % 3 == 0
-        var vert := c.x % 3 == 0
-        if horiz and not vert:
-            draw_line(ctr - Vector2(9, 0), ctr + Vector2(9, 0), line_col, 2.0)
-        elif vert and not horiz:
-            draw_line(ctr - Vector2(0, 9), ctr + Vector2(0, 9), line_col, 2.0)
+    # вулиці: спершу темна «обводка», потім полотно дороги
+    var widths := {1: 5.0, 2: 9.0, 3: 11.0, 4: 13.0, 5: 15.0}
+    for l in _road_lines:
+        var pts: PackedVector2Array = l[1]
+        if pts.size() > 1:
+            _static.draw_polyline(pts, Color("#3a3e46"), float(widths[int(l[0])]) + 3.0, true)
+    for l in _road_lines:
+        var pts: PackedVector2Array = l[1]
+        if pts.size() > 1:
+            var rank: int = l[0]
+            _static.draw_polyline(pts, Color("#5a5f69") if rank >= 2 else Color("#6c717a"), float(widths[rank]), true)
 
-    # квартали
-    for by in blocks_y:
-        for bx in blocks_x:
-            var b := Vector2i(bx, by)
-            var br := Rect2(Vector2(bx * 3 + 1, by * 3 + 1) * CELL, Vector2(2, 2) * CELL)
-            if b == base_block:
-                _draw_base(br)
-            elif parks.has(b):
-                _draw_park(br, b)
-            else:
-                draw_rect(br, Color("#d8d2c2"))
-
+    for p in _other_buildings:
+        _draw_poly(_static, p, Color("#b9b4aa"), Color("#8d887f"))
     for h in houses:
-        _draw_house(h)
+        _draw_poly(_static, h.polygon, h.color, h.color.darkened(0.35))
 
-    # клітинка бази на дорозі (зарядна станція)
+    if _base_polygon.size() >= 3:
+        _draw_poly(_static, _base_polygon, Color("#2d6a8f"), Color("#9fd3f0"))
+
+    # назви вулиць
+    for lb in _labels:
+        _static.draw_set_transform(Vector2(lb["x"], lb["y"]), float(lb["a"]))
+        var t: String = lb["text"]
+        var w := _font.get_string_size(t, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
+        _static.draw_string_outline(_font, Vector2(-w * 0.5, 4), t, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, 3, Color(0.15, 0.16, 0.2, 0.85))
+        _static.draw_string(_font, Vector2(-w * 0.5, 4), t, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.92))
+    _static.draw_set_transform(Vector2.ZERO)
+
+    # позначка бази
+    var bc := _poly_center(_base_polygon) if _base_polygon.size() >= 3 else cell_center(base_cell)
+    _static.draw_string_outline(_font, bc + Vector2(-40, 4), "БАЗА", HORIZONTAL_ALIGNMENT_CENTER, 80, 13, 4, Color("#123047"))
+    _static.draw_string(_font, bc + Vector2(-40, 4), "БАЗА", HORIZONTAL_ALIGNMENT_CENTER, 80, 13, Color.WHITE)
+
+    # атрибуція даних (вимога ліцензії ODbL)
+    var at := "© OpenStreetMap contributors · Overture Maps"
+    var aw := _font.get_string_size(at, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
+    var ap := Vector2(W * CELL - aw - 8, H * CELL - 5)
+    _static.draw_rect(Rect2(ap + Vector2(-4, -11), Vector2(aw + 8, 15)), Color(0, 0, 0, 0.45))
+    _static.draw_string(_font, ap, at, HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color(1, 1, 1, 0.85))
+
+
+func _draw_poly(ci: CanvasItem, p: PackedVector2Array, fill: Color, outline: Color) -> void:
+    if p.size() < 3:
+        return
+    var tri := Geometry2D.triangulate_polygon(p)
+    if tri.is_empty():
+        return
+    ci.draw_colored_polygon(p, fill)
+    var closed := p.duplicate()
+    if closed[0] != closed[closed.size() - 1]:
+        closed.append(closed[0])
+    ci.draw_polyline(closed, outline, 1.0)
+
+
+func _poly_center(p: PackedVector2Array) -> Vector2:
+    var s := Vector2.ZERO
+    for v in p:
+        s += v
+    return s / maxf(1.0, p.size())
+
+
+func _draw() -> void:
+    # зарядна станція біля бази
     var bc := cell_center(base_cell)
-    draw_circle(bc, 15, Color("#2d6a8f"))
-    draw_circle(bc, 15, Color("#9fd3f0"), false, 2.0, true)
-    _text("Z", bc + Vector2(0, 5), 14, Color("#9fd3f0"))
+    draw_circle(bc, 7, Color("#2d6a8f"))
+    draw_circle(bc, 7, Color("#9fd3f0"), false, 1.5, true)
 
     for c in roadworks:
         _draw_roadworks(c, roadworks[c])
@@ -316,7 +397,28 @@ func _draw() -> void:
         for c in lights:
             _draw_light(c)
 
+    # вибрані будинки
+    for h in selected_houses:
+        _outline(h, Color("#ffe066"), 2.5)
+    if house_by_cell.has(hover_cell):
+        var hh: House = house_by_cell[hover_cell]
+        if not selected_houses.has(hh):
+            _outline(hh, Color(1, 1, 1, 0.9), 1.5)
+
+    for id in _flash:
+        var h := houses[id]
+        var a: float = clampf(_flash[id], 0.0, 1.0)
+        draw_circle(h.center, 8, Color(0.2, 0.8, 0.35, a))
+        draw_polyline(PackedVector2Array([h.center + Vector2(-4, 0), h.center + Vector2(-1, 3), h.center + Vector2(4, -3)]), Color(1, 1, 1, a), 2.0)
+
     _draw_order_pins()
+
+
+func _outline(h: House, col: Color, width: float) -> void:
+    var closed := h.polygon.duplicate()
+    if closed.size() > 1 and closed[0] != closed[closed.size() - 1]:
+        closed.append(closed[0])
+    draw_polyline(closed, col, width, true)
 
 
 func _draw_light(c: Vector2i) -> void:
@@ -328,71 +430,29 @@ func _draw_light(c: Vector2i) -> void:
     var red_col := Color("#ff4d4d")
     var h_col := green_col if hg else red_col
     var v_col := red_col if hg else green_col
-    # стоп-лінії: ліворуч/праворуч — для руху по горизонталі, згори/знизу — по вертикалі
-    var e := CELL * 0.5 - 3.0
-    var l := 12.0
+    # стоп-лінії: ліворуч/праворуч — для руху вздовж X, згори/знизу — вздовж Y
+    var e := CELL * 0.5
+    var l := 5.0
     for sx in [-1.0, 1.0]:
         var x: float = ctr.x + sx * e
-        draw_line(Vector2(x, ctr.y - l), Vector2(x, ctr.y + l), Color(0.05, 0.05, 0.07), 7.0)
-        draw_line(Vector2(x, ctr.y - l + 1), Vector2(x, ctr.y + l - 1), h_col, 4.0)
+        draw_line(Vector2(x, ctr.y - l), Vector2(x, ctr.y + l), Color(0.05, 0.05, 0.07), 5.0)
+        draw_line(Vector2(x, ctr.y - l + 1), Vector2(x, ctr.y + l - 1), h_col, 3.0)
     for sy in [-1.0, 1.0]:
         var y: float = ctr.y + sy * e
-        draw_line(Vector2(ctr.x - l, y), Vector2(ctr.x + l, y), Color(0.05, 0.05, 0.07), 7.0)
-        draw_line(Vector2(ctr.x - l + 1, y), Vector2(ctr.x + l - 1, y), v_col, 4.0)
-
-
-func _draw_base(r: Rect2) -> void:
-    draw_rect(r.grow(-3), Color("#2d6a8f"))
-    draw_rect(r.grow(-3), Color("#9fd3f0"), false, 2.0)
-    _text("БАЗА", r.get_center() + Vector2(0, -2), 18, Color.WHITE)
-    _text("склад", r.get_center() + Vector2(0, 16), 11, Color("#cfe7f5"))
-
-
-func _draw_park(r: Rect2, b: Vector2i) -> void:
-    draw_rect(r, Color("#5f9a49"))
-    var rng := RandomNumberGenerator.new()
-    rng.seed = b.x * 92821 + b.y * 6151
-    for i in 6:
-        var p := r.position + Vector2(rng.randf_range(12, r.size.x - 12), rng.randf_range(12, r.size.y - 12))
-        draw_circle(p, rng.randf_range(7, 11), Color("#3f7a35"))
-        draw_circle(p + Vector2(-2, -2), 4, Color("#6fb35a"))
-
-
-func _draw_house(h: House) -> void:
-    var r := Rect2(Vector2(h.cell) * CELL, Vector2(CELL, CELL)).grow(-5)
-    draw_rect(r.grow(1), Color(0, 0, 0, 0.25))
-    draw_rect(r, h.color)
-    draw_rect(r, h.color.darkened(0.35), false, 2.0)
-    # двері — маленька смужка з боку дороги
-    var dir := Vector2(h.door - h.cell)
-    var dp := cell_center(h.cell) + dir * (CELL * 0.5 - 5)
-    var ds := Vector2(10, 4) if dir.y != 0 else Vector2(4, 10)
-    draw_rect(Rect2(dp - ds * 0.5, ds), Color("#3a2a1a"))
-    _text(str(h.number), r.get_center() + Vector2(0, 5), 14, Color(1, 1, 1, 0.9))
-
-    if h == selected_house:
-        draw_rect(r.grow(4), Color("#ffe066"), false, 3.0)
-    elif h.cell == hover_cell:
-        draw_rect(r.grow(3), Color(1, 1, 1, 0.8), false, 2.0)
-
-    if _flash.has(h.id):
-        var a: float = clampf(_flash[h.id], 0.0, 1.0)
-        draw_circle(r.get_center(), 14, Color(0.2, 0.8, 0.35, a))
-        draw_polyline(PackedVector2Array([r.get_center() + Vector2(-7, 0), r.get_center() + Vector2(-2, 6), r.get_center() + Vector2(8, -6)]), Color(1, 1, 1, a), 3.0)
+        draw_line(Vector2(ctr.x - l, y), Vector2(ctr.x + l, y), Color(0.05, 0.05, 0.07), 5.0)
+        draw_line(Vector2(ctr.x - l + 1, y), Vector2(ctr.x + l - 1, y), v_col, 3.0)
 
 
 func _draw_roadworks(c: Vector2i, left: float) -> void:
-    var r := Rect2(Vector2(c) * CELL, Vector2(CELL, CELL)).grow(-3)
+    var r := Rect2(Vector2(c) * CELL, Vector2(CELL, CELL)).grow(-1)
     draw_rect(r, Color("#f28c28"))
-    for i in 4:
-        var x := r.position.x + i * 10.0
-        draw_line(Vector2(x, r.end.y), Vector2(minf(x + 12, r.end.x), r.position.y), Color("#fff4e0"), 3.0)
-    draw_rect(r, Color("#7a3d00"), false, 2.0)
-    var ctr := r.get_center()
-    draw_colored_polygon(PackedVector2Array([ctr + Vector2(0, -12), ctr + Vector2(9, 10), ctr + Vector2(-9, 10)]), Color("#e63946"))
-    draw_line(ctr + Vector2(-5, 3), ctr + Vector2(5, 3), Color.WHITE, 2.0)
+    for i in 3:
+        var x := r.position.x + i * 5.0
+        draw_line(Vector2(x, r.end.y), Vector2(minf(x + 6, r.end.x), r.position.y), Color("#fff4e0"), 2.0)
+    draw_rect(r, Color("#7a3d00"), false, 1.5)
     if left >= 0.0:
-        _text("%d" % ceili(left), r.position + Vector2(r.size.x - 8, 11), 11, Color.BLACK)
+        draw_string_outline(_font, r.position + Vector2(0, -2), "%d" % ceili(left), HORIZONTAL_ALIGNMENT_LEFT, -1, 10, 3, Color.BLACK)
+        draw_string(_font, r.position + Vector2(0, -2), "%d" % ceili(left), HORIZONTAL_ALIGNMENT_LEFT, -1, 10, Color("#ffd166"))
 
 
 func _draw_order_pins() -> void:
@@ -408,12 +468,11 @@ func _draw_order_pins() -> void:
     for hid in per_house:
         var list: Array = per_house[hid]
         var h := houses[hid]
-        var base_p := Vector2(h.cell) * CELL + Vector2(CELL - 7, 7)
         for i in list.size():
             var o: Order = list[i]
-            var p := base_p + Vector2(-i * 9, 0)
-            draw_circle(p, 6, Color("#ff8fab") if o.urgent else Color(0, 0, 0, 0.5))
-            draw_circle(p, 5, o.product_color() if o.status == Order.Status.PENDING else Color(0.5, 0.5, 0.5))
+            var p := h.center + Vector2((i - (list.size() - 1) * 0.5) * 8, -2)
+            draw_circle(p, 5, Color("#ff8fab") if o.urgent else Color(0, 0, 0, 0.6))
+            draw_circle(p, 3.6, o.product_color() if o.status == Order.Status.PENDING else Color(0.5, 0.5, 0.5))
 
 
 func _draw_overlay() -> void:
@@ -423,13 +482,15 @@ func _draw_overlay() -> void:
     if house_by_cell.has(hover_cell):
         var h: House = house_by_cell[hover_cell]
         lines.append(h.address())
+        lines.append("  " + (h.title if h.title != "" else h.kind_label()))
         if robot != null:
             for o: Order in robot.cargo:
                 if o.house == h and o.status == Order.Status.PENDING:
                     lines.append("  чекає: " + o.product_name() + (" (терміново)" if o.urgent else ""))
-        lines.append("ЛКМ — обрати,  Shift+ЛКМ — завантажити")
+        lines.append("ЛКМ — обрати,  Ctrl+ЛКМ — додати до вибору")
+        lines.append("Shift+ЛКМ — одразу завантажити товар")
     elif is_road(hover_cell):
-        lines.append("вул. " + street_name(hover_cell))
+        lines.append(street_name(hover_cell))
         if hover_cell == base_cell:
             lines.append("Зарядна станція бази")
         elif lights.has(hover_cell) and traffic_lights:
@@ -444,18 +505,13 @@ func _draw_overlay() -> void:
     var w := 0.0
     for l in lines:
         w = maxf(w, _font.get_string_size(l, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x)
-    var p := cell_center(hover_cell) + Vector2(18, 14)
+    var cam := get_viewport().get_camera_2d()
+    var z := cam.zoom.x if cam else 1.0
+    var p := cell_center(hover_cell) + Vector2(14, 12) / z
     var size := Vector2(w + 16, lines.size() * 17 + 8)
-    if p.x + size.x > W * CELL:
-        p.x -= size.x + 36
-    if p.y + size.y > H * CELL:
-        p.y -= size.y + 28
-    _overlay.draw_rect(Rect2(p, size), Color(0.08, 0.09, 0.11, 0.92))
-    _overlay.draw_rect(Rect2(p, size), Color(1, 1, 1, 0.25), false, 1.0)
+    _overlay.draw_set_transform(p, 0.0, Vector2.ONE / z)
+    _overlay.draw_rect(Rect2(Vector2.ZERO, size), Color(0.08, 0.09, 0.11, 0.92))
+    _overlay.draw_rect(Rect2(Vector2.ZERO, size), Color(1, 1, 1, 0.25), false, 1.0)
     for i in lines.size():
-        _overlay.draw_string(_font, p + Vector2(8, 18 + i * 17), lines[i], HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE if i == 0 else Color(0.8, 0.84, 0.9))
-
-
-func _text(s: String, center_baseline: Vector2, size: int, col: Color) -> void:
-    var w := 200.0
-    draw_string(_font, center_baseline - Vector2(w * 0.5, 0), s, HORIZONTAL_ALIGNMENT_CENTER, w, size, col)
+        _overlay.draw_string(_font, Vector2(8, 18 + i * 17), lines[i], HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE if i == 0 else Color(0.8, 0.84, 0.9))
+    _overlay.draw_set_transform(Vector2.ZERO)

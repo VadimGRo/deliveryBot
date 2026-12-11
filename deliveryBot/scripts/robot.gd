@@ -11,10 +11,10 @@ enum State { AT_BASE, PLANNING, DRIVING, WAITING, DELIVERING, CHARGING }
 
 const ID := "robot"
 
-@export var speed := 3.0                 # клітинок за секунду
+@export var speed := 6.0                 # клітинок за секунду (1 клітинка ≈ 20 м)
 @export var capacity_kg := 15.0
 @export var max_slots := 10
-@export var drain_per_cell := 0.4        # % заряду на клітинку
+@export var drain_per_cell := 0.12       # % заряду на клітинку
 @export var charge_per_sec := 12.0       # % заряду за секунду на базі
 @export var wait_before_detour := 1.0    # скільки чекати перешкоду перед об'їздом
 @export var unreachable_timeout := 8.0   # скільки чекати, якщо адреса відрізана
@@ -40,11 +40,12 @@ var path: Array[Vector2i] = []       # клітинки до поточної ц
 var _leg_status := ""
 var _timer := 0.0
 var _wait_time := 0.0
+var _stuck_time := 0.0              # скільки стоїмо перед перешкодою без руху
 var _blocked_time := 0.0
 var _retry := 0.0
 var _deferred := {}
 var _order_seq := 0
-var _trip_cells := 0
+var _trip_cells := 0.0      # пройдено за рейс, у клітинках (діагональ ≈ 1.4)
 var _trip_delivered := 0
 var _trip_time := 0.0
 var _trip_replans := 0
@@ -63,7 +64,7 @@ var delivered_total := 0
 var failed_total := 0
 var trips := 0
 var replans := 0
-var cells_total := 0
+var cells_total := 0.0
 var delivery_time_sum := 0.0
 var red_stops := 0
 var charge_stops := 0
@@ -207,16 +208,17 @@ func plan_route(from: Vector2i, doors: Array[Vector2i]) -> Dictionary:
         cur = target
 
     ordered.append_array(unreachable)   # відрізані адреси — в кінець, можливо, ремонт закінчиться
-    var length := RouteOptimizer.length(mat, order)
+    # у таблиці відстані в десятих частках клітинки — переводимо в клітинки
+    var length := roundi(RouteOptimizer.length(mat, order) / 10.0)
     return {
         "doors": ordered,
         "urgent": urgent_doors,
         "length": length,
-        "naive": RouteOptimizer.length(mat, reachable),
+        "naive": roundi(RouteOptimizer.length(mat, reachable) / 10.0),
         "unreachable": unreachable.size(),
         "line": line,
         "eta": length / speed + ordered.size() * 0.8,
-        "first_need": 0.0 if order.is_empty() else (mat[0][order[0]] + mat[order[0]][0]) * drain_per_cell * 1.15,
+        "first_need": 0.0 if order.is_empty() else (mat[0][order[0]] + mat[order[0]][0]) / 10.0 * drain_per_cell * 1.15,
     }
 
 
@@ -256,7 +258,7 @@ func start_trip() -> String:
     if err != "":
         return err
     trips += 1
-    _trip_cells = 0
+    _trip_cells = 0.0
     _trip_delivered = 0
     _trip_time = 0.0
     _trip_replans = replans
@@ -345,7 +347,7 @@ func _next_leg() -> void:
         if cell != map.base_cell:
             var field := Pathfinder.distance_field(goal, map.is_drivable)
             if field.has(cell) and field.has(map.base_cell):
-                var need: float = (int(field[cell]) + int(field[map.base_cell])) * drain_per_cell * 1.1
+                var need: float = (int(field[cell]) + int(field[map.base_cell])) / 10.0 * drain_per_cell * 1.1
                 if battery < need:
                     stops.push_front(goal)
                     going_home = true
@@ -362,19 +364,20 @@ func _door_label(door: Vector2i) -> String:
     for o in pending():
         if o.house.door == door:
             return o.house.address()
-    return "вул. " + map.street_name(door)
+    return map.street_name(door)
 
 
 func _drive(delta: float) -> void:
     if _moving:
-        _move_t += delta * speed * (0.4 if battery <= 0.0 else 1.0)
+        var step := Pathfinder.step_cost(cell - _from) / 10.0
+        _move_t += delta * speed / step * (0.4 if battery <= 0.0 else 1.0)
         pos = map.cell_center(_from).lerp(map.cell_center(cell), minf(_move_t, 1.0))
         if _move_t >= 1.0:
             _moving = false
             map.release(_from, ID)
-            battery = maxf(0.0, battery - drain_per_cell)
-            cells_total += 1
-            _trip_cells += 1
+            battery = maxf(0.0, battery - drain_per_cell * step)
+            cells_total += step
+            _trip_cells += step
         return
 
     if cell == goal:
@@ -418,11 +421,14 @@ func _drive(delta: float) -> void:
         status = "Чекаю: на дорозі перешкода"
         _sensor_cell = nxt
         _sensor_kind = 1
+        _stuck_time += delta
         if _wait_time >= wait_before_detour:
             var old_len := path.size()
-            if _replan({nxt: true}) and path.size() <= old_len + 8:
+            # спершу шукаємо короткий об'їзд; якщо стоїмо довго — погоджуємось і на довший
+            var max_extra := 20 if _stuck_time < 5.0 else 400
+            if _replan({nxt: true}) and path.size() <= old_len + max_extra:
                 replans += 1
-                GameLog.add("Об'їжджаю перешкоду на вул. %s (+%d кл.)" % [map.street_name(nxt), path.size() - old_len])
+                GameLog.add("Об'їжджаю перешкоду: %s (+%d м)" % [map.street_name(nxt), roundi((path.size() - old_len) * map.meters_per_cell)])
                 _wait_time = 0.0
             else:
                 _replan({})
@@ -434,6 +440,7 @@ func _drive(delta: float) -> void:
     status = _leg_status
     _sensor_kind = 0
     _wait_time = 0.0
+    _stuck_time = 0.0
     map.reserve(nxt, ID)
     _from = cell
     cell = nxt
@@ -529,7 +536,7 @@ func _finish_trip() -> void:
     state = State.AT_BASE
     going_home = false
     path.clear()
-    var msg := "[b]Рейс #%d завершено.[/b] Доставлено: %d, пройдено %d кл., заряд %.0f%%" % [trips, _trip_delivered, _trip_cells, battery]
+    var msg := "[b]Рейс #%d завершено.[/b] Доставлено: %d, пройдено %.1f км, заряд %.0f%%" % [trips, _trip_delivered, _trip_cells * map.meters_per_cell / 1000.0, battery]
     if returned > 0:
         msg += ". [color=#ffb347]Повернуто на базу: %d[/color] — можна відправити ще раз" % returned
     GameLog.add(msg)
@@ -562,8 +569,9 @@ func _draw() -> void:
         var pts := PackedVector2Array([pos])
         for c in path:
             pts.append(map.cell_center(c))
-        draw_polyline(pts, Color(0.25, 0.9, 1.0, 0.9), 4.0, true)
-        draw_circle(map.cell_center(goal), 6, Color(0.25, 0.9, 1.0))
+        draw_polyline(pts, Color(0.1, 0.1, 0.15, 0.6), 5.0, true)
+        draw_polyline(pts, Color(0.25, 0.9, 1.0, 0.95), 3.0, true)
+        draw_circle(map.cell_center(goal), 4, Color(0.25, 0.9, 1.0))
 
     # номери зупинок у порядку об'їзду
     var order: Array[Vector2i] = []
@@ -578,15 +586,15 @@ func _draw() -> void:
     for i in order.size():
         var c := map.cell_center(order[i])
         var ring := Color("#ff8fab") if urgent.has(order[i]) else Color(0.25, 0.9, 1.0)
-        draw_circle(c, 11, Color(0.06, 0.07, 0.09, 0.85))
-        draw_circle(c, 11, ring, false, 2.0, true)
-        draw_string(ThemeDB.fallback_font, c + Vector2(-20, 5), str(i + 1), HORIZONTAL_ALIGNMENT_CENTER, 40, 13, Color.WHITE)
+        draw_circle(c, 8, Color(0.06, 0.07, 0.09, 0.9))
+        draw_circle(c, 8, ring, false, 1.5, true)
+        draw_string(ThemeDB.fallback_font, c + Vector2(-20, 4), str(i + 1), HORIZONTAL_ALIGNMENT_CENTER, 40, 10, Color.WHITE)
 
     # «сенсори»: зона огляду попереду і те, що зупинило робота
     if state in [State.DRIVING, State.WAITING]:
         var cone := PackedVector2Array([pos])
         for k in 7:
-            cone.append(pos + Vector2.from_angle(heading - 0.6 + k * 0.2) * 52.0)
+            cone.append(pos + Vector2.from_angle(heading - 0.6 + k * 0.2) * 34.0)
         draw_colored_polygon(cone, Color(0.3, 0.9, 1.0, 0.10))
     if state == State.WAITING and _sensor_kind != 0:
         var r := Rect2(Vector2(_sensor_cell) * CityMap.CELL, Vector2(CityMap.CELL, CityMap.CELL)).grow(-2)
@@ -598,7 +606,7 @@ func _draw() -> void:
         body = Color("#ffd166")
     elif state == State.CHARGING:
         body = Color("#9fd3f0")
-    draw_set_transform(pos, heading)
+    draw_set_transform(pos, heading, Vector2(0.55, 0.55))
     draw_rect(Rect2(-12, -15, 9, 5), Color("#1e222a"))
     draw_rect(Rect2(3, -15, 9, 5), Color("#1e222a"))
     draw_rect(Rect2(-12, 10, 9, 5), Color("#1e222a"))
@@ -616,11 +624,11 @@ func _draw() -> void:
     draw_set_transform(Vector2.ZERO)
 
     # індикатор заряду
-    var bp := pos + Vector2(-15, -24)
-    draw_rect(Rect2(bp, Vector2(30, 5)), Color(0, 0, 0, 0.6))
+    var bp := pos + Vector2(-9, -15)
+    draw_rect(Rect2(bp, Vector2(18, 3)), Color(0, 0, 0, 0.6))
     var bc := Color("#7ee081") if battery > 50 else (Color("#ffd166") if battery > 20 else Color("#ff6b6b"))
-    draw_rect(Rect2(bp, Vector2(30 * battery / 100.0, 5)), bc)
+    draw_rect(Rect2(bp, Vector2(18 * battery / 100.0, 3)), bc)
 
     if state == State.WAITING:
-        draw_circle(pos + Vector2(16, -20), 8, Color("#ffd166"))
-        draw_string(ThemeDB.fallback_font, pos + Vector2(6, -15), "!", HORIZONTAL_ALIGNMENT_CENTER, 20, 14, Color.BLACK)
+        draw_circle(pos + Vector2(11, -13), 5, Color("#ffd166"))
+        draw_string(ThemeDB.fallback_font, pos + Vector2(1, -9), "!", HORIZONTAL_ALIGNMENT_CENTER, 20, 10, Color.BLACK)

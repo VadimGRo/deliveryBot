@@ -3,8 +3,8 @@ extends RefCounted
 ## Порівняння «робот-кур'єр проти кур'єра-людини на авто» для того самого маршруту.
 ## Усі числа нижче — ПРИПУЩЕННЯ для оцінки. Змініть їх під свої дані.
 
-# --- масштаб міста
-const METERS_PER_CELL := 50.0
+# --- масштаб міста (задається картою при завантаженні)
+static var meters_per_cell := 20.0
 
 # --- робот-кур'єр (тротуарний електроробот)
 const ROBOT_SPEED_KMH := 6.0            # швидкість пішохода
@@ -24,8 +24,8 @@ const CO2_KG_PER_L := 2.3
 
 ## cells — пройдено клітинок, deliveries — доставлено посилок,
 ## battery_pct — витрачено заряду (%) за рейс.
-static func compare(cells: int, deliveries: int, battery_pct: float) -> Dictionary:
-    var km := cells * METERS_PER_CELL / 1000.0
+static func compare(cells: float, deliveries: int, battery_pct: float) -> Dictionary:
+    var km := cells * meters_per_cell / 1000.0
 
     var robot_h := km / ROBOT_SPEED_KMH + deliveries * ROBOT_HANDOVER_MIN / 60.0
     var robot_kwh := battery_pct / 100.0 * ROBOT_BATTERY_KWH

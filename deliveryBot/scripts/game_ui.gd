@@ -7,13 +7,14 @@ var map: CityMap
 var robot: Robot
 var traffic: Traffic
 
-var selected_house: House = null
+var selected_houses: Array[House] = []   # можна обрати кілька адрес одразу
 var selected_product: Dictionary = {}
 
 var _state_label: Label
 var _battery_bar: ProgressBar
 var _load_label: Label
 var _addr_label: Label
+var _load_btn: Button
 var _product_group := ButtonGroup.new()
 var _cargo_list: VBoxContainer
 var _plan_label: Label
@@ -52,7 +53,7 @@ func setup(m: Node) -> void:
 
 func show_welcome() -> void:
     _show_modal("""[font_size=26][color=#4cc9f0][b]РОБОТ-КУР'ЄР[/b][/color][/font_size]
-[color=#aab4c3]Симулятор автономної доставки посилок містом[/color]
+[color=#aab4c3]Симулятор автономної доставки посилок · карта: центр Вінниці[/color]
 
 Ви — оператор складу. Завантажте в робота товари й вкажіть адреси.
 Далі робот [b]усе робить сам[/b]: будує маршрут, об'їжджає машини,
@@ -62,12 +63,16 @@ func show_welcome() -> void:
 [b]Як грати[/b]
   1. [color=#ffe066]ЛКМ[/color] по будинку — обрати адресу
   2. Обрати товар праворуч → [color=#ffe066]«Завантажити в робота»[/color]
-       ([color=#ffe066]Shift + ЛКМ[/color] по будинку — завантажити одразу)
+       [color=#ffe066]Ctrl + ЛКМ[/color] — обрати [b]кілька адрес[/b] і завантажити на всі одразу
+       [color=#ffe066]Shift + ЛКМ[/color] — одразу завантажити товар на будинок
   3. [color=#ffe066]Пробіл[/color] — відправити в рейс
 
 [b]Під час рейсу[/b]
   [color=#ffe066]ПКМ[/color] по дорозі — перекрити її й подивитися, як робот об'їде
-  [color=#ffe066]P[/color] — пауза,  [color=#ffe066]1–4[/color] — швидкість,  [color=#ffe066]H[/color] — ця довідка""", "Почати")
+  [color=#ffe066]P[/color] — пауза,  [color=#ffe066]1–4[/color] — швидкість,  [color=#ffe066]H[/color] — ця довідка
+  [color=#ffe066]Колесо[/color] — масштаб,  [color=#ffe066]СКМ / WASD[/color] — рух карти,  [color=#ffe066]F[/color] — стежити за роботом
+
+[color=#8a93a6]Вулиці й будинки — справжні (© OpenStreetMap contributors), номери будинків — умовні.[/color]""", "Почати")
 
 
 # ================================================================ побудова
@@ -112,13 +117,20 @@ func _build() -> void:
     _load_label = _label(v, "")
 
     # ---- адреса
-    _section(v, "1. Адреса доставки")
-    _addr_label = _label(v, "")
+    _section(v, "1. Адреси доставки (можна кілька)")
+    _addr_label = _label(v, "", 13)
     _addr_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+    _addr_label.custom_minimum_size.y = 36
     var addr_row := HBoxContainer.new()
     v.add_child(addr_row)
-    _button(addr_row, "Випадкова адреса", func() -> void:
-        select_house(map.houses[randi() % map.houses.size()]))
+    _button(addr_row, "Випадкова", func() -> void:
+        select_house(map.houses[randi() % map.houses.size()])).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _button(addr_row, "+3 випадкові", func() -> void:
+        for i in 3:
+            var h := map.houses[randi() % map.houses.size()]
+            if not selected_houses.has(h):
+                toggle_house(h)).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _button(addr_row, "Скинути", func() -> void: select_house(null)).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
     # ---- товар
     _section(v, "2. Товар")
@@ -143,9 +155,9 @@ func _build() -> void:
 
     var load_row := HBoxContainer.new()
     v.add_child(load_row)
-    var load_btn := _button(load_row, "Завантажити в робота  ↓", _on_load)
-    load_btn.custom_minimum_size.y = 34
-    load_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _load_btn = _button(load_row, "Завантажити в робота  ↓", _on_load)
+    _load_btn.custom_minimum_size.y = 34
+    _load_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
     _urgent_cb = CheckBox.new()
     _urgent_cb.text = "Терміново"
     _urgent_cb.focus_mode = Control.FOCUS_NONE
@@ -191,7 +203,7 @@ func _build() -> void:
     _stats_label = _label(v, "", 13)
 
     _section(v, "Керування")
-    var help := _label(v, "ЛКМ по будинку — обрати адресу\nShift + ЛКМ — одразу завантажити обраний товар\nПКМ по дорозі — поставити / прибрати перешкоду\nПробіл — старт,  R — 5 випадкових,  P — пауза,  1–4 — швидкість\nПід час рейсу робот керує собою сам.", 12)
+    var help := _label(v, "ЛКМ — обрати адресу,  Ctrl+ЛКМ — кілька адрес\nShift+ЛКМ — одразу завантажити товар\nПКМ по дорозі — перекрити / відкрити\nКолесо — масштаб,  СКМ / WASD — рух карти,  F — стежити\nПробіл — старт,  R — 5 випадкових,  P — пауза,  1–4 — швидкість", 12)
     help.modulate = Color(1, 1, 1, 0.65)
 
     # ---- журнал під картою
@@ -267,7 +279,7 @@ func _build() -> void:
 
     var city_row := HBoxContainer.new()
     sv.add_child(city_row)
-    _button(city_row, "Нове місто", func() -> void: main.new_city()).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _button(city_row, "Перезапуск", func() -> void: main.new_city()).size_flags_horizontal = Control.SIZE_EXPAND_FILL
     _button(city_row, "Довідка (H)", show_welcome).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
     _build_modal(theme)
@@ -323,24 +335,58 @@ func _close_modal() -> void:
 
 # ================================================================ дії
 
+## Обрати одну адресу (null — скинути вибір).
 func select_house(h: House) -> void:
-    selected_house = h
-    map.selected_house = h
+    selected_houses.clear()
+    if h != null:
+        selected_houses.append(h)
+    map.selected_houses = selected_houses
 
 
-func _on_house_clicked(h: House, quick: bool) -> void:
-    select_house(h)
-    if quick:
-        _on_load()
-
-
-func _on_load() -> void:
-    var urgent := _urgent_cb.button_pressed
-    var err := robot.add_order(selected_product, selected_house, urgent)
-    if err != "":
-        _show_msg(err)
+## Додати адресу до вибору або прибрати її звідти.
+func toggle_house(h: House) -> void:
+    if selected_houses.has(h):
+        selected_houses.erase(h)
     else:
-        GameLog.add("Завантажено%s: %s → %s" % [" [color=#ff8fab](терміново)[/color]" if urgent else "", selected_product["name"], selected_house.address()])
+        selected_houses.append(h)
+    map.selected_houses = selected_houses
+
+
+func _on_house_clicked(h: House, mode: int) -> void:
+    match mode:
+        1:
+            toggle_house(h)
+        2:
+            select_house(h)
+            _on_load()
+        _:
+            select_house(h)
+
+
+## Завантажити обраний товар на всі обрані адреси.
+func _on_load() -> void:
+    if selected_houses.is_empty():
+        _show_msg("Спершу обери адресу (клікни на будинок; Ctrl+клік — кілька адрес)")
+        return
+    var urgent := _urgent_cb.button_pressed
+    var loaded: Array[String] = []
+    var err := ""
+    for h in selected_houses:
+        err = robot.add_order(selected_product, h, urgent)
+        if err != "":
+            break
+        loaded.append(h.address())
+    if not loaded.is_empty():
+        var tag := " [color=#ff8fab](терміново)[/color]" if urgent else ""
+        if loaded.size() == 1:
+            GameLog.add("Завантажено%s: %s → %s" % [tag, selected_product["name"], loaded[0]])
+        else:
+            GameLog.add("Завантажено%s: %s на %d адрес — %s" % [tag, selected_product["name"], loaded.size(), "; ".join(loaded)])
+    if err != "":
+        if loaded.is_empty():
+            _show_msg(err)
+        else:
+            _show_msg("Завантажено %d з %d адрес. %s" % [loaded.size(), selected_houses.size(), err])
 
 
 func _on_trip_finished(s: Dictionary) -> void:
@@ -352,14 +398,15 @@ func _on_trip_finished(s: Dictionary) -> void:
     if int(s["returned"]) > 0:
         t += "Повернуто на склад:  [b][color=#ffb347]%d[/color][/b]\n" % s["returned"]
     t += "Час рейсу:  [b]%d с[/b]\n" % int(s["time"])
-    t += "Пройдено:  [b]%d клітинок[/b]  (план %d)\n" % [s["cells"], s["planned"]]
+    var mpc := map.meters_per_cell / 1000.0
+    t += "Пройдено:  [b]%.2f км[/b]  (план %.2f км)\n" % [float(s["cells"]) * mpc, int(s["planned"]) * mpc]
     if saved > 0:
-        t += "Оптимізація маршруту зекономила:  [b][color=#7ee081]%d кл. (%d%%)[/color][/b]\n" % [saved, roundi(100.0 * saved / maxf(1.0, s["naive"]))]
+        t += "Оптимізація маршруту зекономила:  [b][color=#7ee081]%d м (%d%%)[/color][/b]\n" % [roundi(saved * map.meters_per_cell), roundi(100.0 * saved / maxf(1.0, s["naive"]))]
     t += "Перепланувань у дорозі:  [b]%d[/b]\n" % s["replans"]
     t += "Витрачено заряду:  [b]%.0f%%[/b]" % s["battery_used"]
 
     if int(s["delivered"]) > 0:
-        var e: Dictionary = Economics.compare(int(s["cells"]), int(s["delivered"]), float(s["battery_used"]))
+        var e: Dictionary = Economics.compare(float(s["cells"]), int(s["delivered"]), float(s["battery_used"]))
         _saved_total += float(e["saved"])
         _co2_total += float(e["car_co2"])
         t += "\n\n[color=#4cc9f0][b]Робот проти кур'єра на авто[/b][/color]  [color=#8a93a6](оцінка для %.1f км)[/color]\n" % e["km"]
@@ -461,14 +508,25 @@ func _process(_delta: float) -> void:
     var fill := _battery_bar.get_theme_stylebox("fill") as StyleBoxFlat
     fill.bg_color = Color("#2a9d8f") if robot.battery > 50 else (Color("#e9a23b") if robot.battery > 20 else Color("#e63946"))
     _load_label.text = "Вантаж: %.1f / %.0f кг   ·   відсіки: %d / %d" % [robot.load_kg(), robot.capacity_kg, robot.pending().size(), robot.max_slots]
-    _addr_label.text = selected_house.address() if selected_house else "Клікни на будинок на карті"
+    match selected_houses.size():
+        0:
+            _addr_label.text = "Клікни на будинок на карті.\nCtrl + клік — обрати кілька адрес."
+        1:
+            _addr_label.text = selected_houses[0].address() + "\n" + (selected_houses[0].title if selected_houses[0].title != "" else selected_houses[0].kind_label())
+        _:
+            var names: Array[String] = []
+            for i in mini(3, selected_houses.size()):
+                names.append(selected_houses[i].address())
+            _addr_label.text = "Обрано адрес: %d\n%s%s" % [selected_houses.size(), "; ".join(names), "…" if selected_houses.size() > 3 else ""]
+    _load_btn.text = "Завантажити на %d адрес  ↓" % selected_houses.size() if selected_houses.size() > 1 else "Завантажити в робота  ↓"
     _start_btn.disabled = not robot.is_home()
     _recall_btn.visible = robot.can_recall()
 
     if robot.is_home() and not robot.preview.is_empty():
         var pv := robot.preview
-        var t := "План: %d адрес, ~%d клітинок (без оптимізації %d), ~%d с. Потрібно ~%.0f%% заряду." % [
-            pv["doors"].size(), pv["length"], pv["naive"], int(pv["eta"]), robot.energy_needed()]
+        var mpc := map.meters_per_cell / 1000.0
+        var t := "План: %d адрес, ~%.1f км (без оптимізації %.1f км), ~%d с. Потрібно ~%.0f%% заряду." % [
+            pv["doors"].size(), int(pv["length"]) * mpc, int(pv["naive"]) * mpc, int(pv["eta"]), robot.energy_needed()]
         if not robot.enough_for_whole_trip():
             t += " Робот підзарядиться посеред рейсу."
         if int(pv["unreachable"]) > 0:
@@ -481,8 +539,8 @@ func _process(_delta: float) -> void:
 
     var avg := robot.delivery_time_sum / robot.delivered_total if robot.delivered_total > 0 else 0.0
     var eco := "\nЕкономія проти кур'єра на авто: %.0f грн, CO2: %.1f кг" % [_saved_total, _co2_total] if _saved_total > 0.0 else ""
-    _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %d кл.\nПерепланувань: %d   Світлофорів: %d   Підзарядок: %d" % [
-        robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total, robot.replans, robot.red_stops, robot.charge_stops] + eco
+    _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %.1f км\nПерепланувань: %d   Світлофорів: %d   Підзарядок: %d" % [
+        robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total * map.meters_per_cell / 1000.0, robot.replans, robot.red_stops, robot.charge_stops] + eco
 
     if _msg_time > 0.0:
         _msg_time -= real_delta
