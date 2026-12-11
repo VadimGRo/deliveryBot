@@ -16,6 +16,24 @@ func weight() -> float:
     return product["weight"]
 
 
+func slots() -> int:
+    return int(product.get("slots", 1))
+
+
+func hot_in_time() -> bool:
+    return delivered_at >= 0.0 and delivered_at <= Catalog.HOT_SECONDS
+
+
+## Скільки заплатять за доставку.
+func pay() -> int:
+    var k := 1.0
+    if urgent:
+        k += Catalog.URGENT_BONUS
+    if product.get("hot", false) and hot_in_time():
+        k += Catalog.HOT_BONUS
+    return roundi(int(product.get("fee", 40)) * k)
+
+
 func product_name() -> String:
     return product["name"]
 

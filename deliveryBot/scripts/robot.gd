@@ -68,14 +68,56 @@ var cells_total := 0.0
 var delivery_time_sum := 0.0
 var red_stops := 0
 var charge_stops := 0
+var earned_trip := 0
+var model_name := "Кур'єр-Міні"
+var has_thermo := false
+var has_safe := false
+var body_color := Color("#e8f1f5")
+var body_size := 0.55
 
 
 func setup(m: CityMap) -> void:
+    apply_stats()
     map = m
     cell = m.base_cell
     _from = cell
     pos = m.cell_center(cell)
     m.reserve(cell, ID)
+
+
+## Взяти характеристики з гаража (модель + покращення).
+func apply_stats() -> void:
+    var s := Garage.stats()
+    model_name = s["name"]
+    capacity_kg = s["capacity"]
+    max_slots = s["slots"]
+    speed = s["speed"]
+    drain_per_cell = s["drain"]
+    has_thermo = s["thermo"]
+    has_safe = s["safe"]
+    body_color = s["color"]
+    body_size = s["size"]
+    if map != null:
+        _cargo_updated()
+
+
+func slots_used() -> int:
+    var n := 0
+    for o in pending():
+        n += o.slots()
+    return n
+
+
+func has_fragile() -> bool:
+    for o in pending():
+        if o.product.get("fragile", false):
+            return true
+    return false
+
+
+## Швидкість з урахуванням крихкого вантажу.
+func effective_speed() -> float:
+    return speed * (Catalog.FRAGILE_SPEED if has_fragile() else 1.0)
 
 
 func is_home() -> bool:
@@ -107,8 +149,13 @@ func add_order(product: Dictionary, house: House, urgent := false) -> String:
         return "Спершу обери адресу (клікни на будинок)"
     if product.is_empty():
         return "Спершу обери товар"
-    if cargo.size() >= max_slots:
-        return "Усі %d відсіків зайняті" % max_slots
+    if product.get("cold", false) and not has_thermo:
+        return "%s потребує термобокса — купи його в гаражі" % product["name"]
+    if product.get("safe", false) and not has_safe:
+        return "%s — цінний товар, потрібен сейф (гараж)" % product["name"]
+    var need := int(product.get("slots", 1))
+    if slots_used() + need > max_slots:
+        return "Не вистачає відсіків: %s займає %d, вільно %d з %d" % [product["name"], need, max_slots - slots_used(), max_slots]
     var w: float = product["weight"]
     if load_kg() + w > capacity_kg + 0.001:
         return "Перевантаження: %.1f з %.0f кг" % [load_kg() + w, capacity_kg]
@@ -217,7 +264,7 @@ func plan_route(from: Vector2i, doors: Array[Vector2i]) -> Dictionary:
         "naive": roundi(RouteOptimizer.length(mat, reachable) / 10.0),
         "unreachable": unreachable.size(),
         "line": line,
-        "eta": length / speed + ordered.size() * 0.8,
+        "eta": length / effective_speed() + ordered.size() * 0.8,
         "first_need": 0.0 if order.is_empty() else (mat[0][order[0]] + mat[order[0]][0]) / 10.0 * drain_per_cell * 1.15,
     }
 
@@ -260,6 +307,7 @@ func start_trip() -> String:
     trips += 1
     _trip_cells = 0.0
     _trip_delivered = 0
+    earned_trip = 0
     _trip_time = 0.0
     _trip_replans = replans
     _trip_battery_start = battery
@@ -275,6 +323,8 @@ func start_trip() -> String:
     if int(preview["unreachable"]) > 0:
         msg += ", [color=#ffb347]%d адрес зараз відрізано[/color]" % preview["unreachable"]
     GameLog.add(msg)
+    if has_fragile():
+        GameLog.add("Крихкий вантаж: їду обережно (швидкість %d%%)" % roundi(Catalog.FRAGILE_SPEED * 100))
     if not enough_for_whole_trip():
         GameLog.add("[color=#ffd166]Заряду (%.0f%%) на весь маршрут (~%.0f%%) не вистачить — робот сам заїде на підзарядку посеред рейсу.[/color]" % [battery, energy_needed()])
     state = State.PLANNING
@@ -370,7 +420,7 @@ func _door_label(door: Vector2i) -> String:
 func _drive(delta: float) -> void:
     if _moving:
         var step := Pathfinder.step_cost(cell - _from) / 10.0
-        _move_t += delta * speed / step * (0.4 if battery <= 0.0 else 1.0)
+        _move_t += delta * effective_speed() / step * (0.4 if battery <= 0.0 else 1.0)
         pos = map.cell_center(_from).lerp(map.cell_center(cell), minf(_move_t, 1.0))
         if _move_t >= 1.0:
             _moving = false
@@ -512,7 +562,13 @@ func _deliver_here() -> void:
             delivered_total += 1
             _trip_delivered += 1
             map.flash_house(o.house)
-            GameLog.add("[color=#7ee081]Доставлено%s:[/color] %s → %s (за %d с)" % [" терміново" if o.urgent else "", o.product_name(), o.house.address(), int(_trip_time)])
+            var pay := o.pay()
+            earned_trip += pay
+            Garage.earn(pay)
+            var hot := ""
+            if o.product.get("hot", false):
+                hot = " гарячим!" if o.hot_in_time() else " (вже охололо)"
+            GameLog.add("[color=#7ee081]Доставлено%s:[/color] %s → %s (за %d с%s) [color=#ffe066]+%d грн[/color]" % [" терміново" if o.urgent else "", o.product_name(), o.house.address(), int(_trip_time), hot, pay])
     cargo_changed.emit()
 
 
@@ -552,7 +608,9 @@ func _finish_trip() -> void:
         "battery_used": _trip_cells * drain_per_cell,   # спожито енергії (з урахуванням підзарядок)
         "replans": replans - _trip_replans,
         "recalled": _recalled,
+        "earned": earned_trip,
     })
+    Garage.save()
 
 
 # ================================================================ малювання
@@ -601,12 +659,12 @@ func _draw() -> void:
         draw_rect(r, Color("#ff4d4d") if _sensor_kind == 1 else Color("#ffd166"), false, 3.0)
 
     # сам робот
-    var body := Color("#e8f1f5")
+    var body := body_color
     if state == State.WAITING:
         body = Color("#ffd166")
     elif state == State.CHARGING:
         body = Color("#9fd3f0")
-    draw_set_transform(pos, heading, Vector2(0.55, 0.55))
+    draw_set_transform(pos, heading, Vector2(body_size, body_size))
     draw_rect(Rect2(-12, -15, 9, 5), Color("#1e222a"))
     draw_rect(Rect2(3, -15, 9, 5), Color("#1e222a"))
     draw_rect(Rect2(-12, 10, 9, 5), Color("#1e222a"))

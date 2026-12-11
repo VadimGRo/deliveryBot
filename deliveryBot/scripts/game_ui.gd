@@ -34,6 +34,13 @@ var _recall_btn: Button
 var _modal: Control
 var _modal_text: RichTextLabel
 var _modal_btn: Button
+var _model_label: Label
+var _money_label: Label
+var _product_buttons: Array[Button] = []
+var _product_info: Label
+var _garage: Control
+var _garage_box: VBoxContainer
+var _garage_msg: Label
 
 const PANEL_X := 1145.0
 const ACCENT := Color("#4cc9f0")
@@ -66,6 +73,8 @@ func show_welcome() -> void:
        [color=#ffe066]Ctrl + ЛКМ[/color] — обрати [b]кілька адрес[/b] і завантажити на всі одразу
        [color=#ffe066]Shift + ЛКМ[/color] — одразу завантажити товар на будинок
   3. [color=#ffe066]Пробіл[/color] — відправити в рейс
+  4. За доставки платять. [color=#ffe066]G[/color] — гараж: купуйте нових роботів
+       і покращення (рама, відсіки, акумулятор, мотор, термобокс, сейф)
 
 [b]Під час рейсу[/b]
   [color=#ffe066]ПКМ[/color] по дорозі — перекрити її й подивитися, як робот об'їде
@@ -115,6 +124,14 @@ func _build() -> void:
     _battery_bar.add_theme_stylebox_override("fill", _box(Color("#2a9d8f"), 0, 4))
     bat_row.add_child(_battery_bar)
     _load_label = _label(v, "")
+    var gar_row := HBoxContainer.new()
+    v.add_child(gar_row)
+    _model_label = _label(gar_row, "", 13)
+    _model_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _money_label = _label(gar_row, "", 14)
+    _money_label.add_theme_color_override("font_color", Color("#ffe066"))
+    var gb := _button(gar_row, "Гараж (G)", open_garage)
+    gb.tooltip_text = "Купити кращого робота або покращити поточного"
 
     # ---- адреса
     _section(v, "1. Адреси доставки (можна кілька)")
@@ -135,13 +152,16 @@ func _build() -> void:
     # ---- товар
     _section(v, "2. Товар")
     var grid := GridContainer.new()
-    grid.columns = 2
+    grid.columns = 3
     grid.add_theme_constant_override("h_separation", 6)
     grid.add_theme_constant_override("v_separation", 4)
     v.add_child(grid)
     for p in Catalog.products:
         var b := Button.new()
-        b.text = "%s  (%.1f кг)" % [p["name"], p["weight"]]
+        b.text = p["name"]
+        b.tooltip_text = Catalog.describe(p)
+        b.add_theme_font_size_override("font_size", 13)
+        b.clip_text = true
         b.toggle_mode = true
         b.button_group = _product_group
         b.focus_mode = Control.FOCUS_NONE
@@ -150,8 +170,15 @@ func _build() -> void:
         b.icon = _swatch(p["color"])
         b.toggled.connect(func(on: bool) -> void:
             if on:
-                selected_product = p)
+                selected_product = p
+                _update_product_info())
+        b.set_meta("product", p)
         grid.add_child(b)
+        _product_buttons.append(b)
+    _product_info = _label(v, "", 12)
+    _product_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+    _product_info.custom_minimum_size.y = 32
+    _product_info.modulate = Color(1, 1, 1, 0.8)
 
     var load_row := HBoxContainer.new()
     v.add_child(load_row)
@@ -168,7 +195,7 @@ func _build() -> void:
     # ---- вантаж
     _section(v, "3. Вантаж робота")
     var cargo_scroll := ScrollContainer.new()
-    cargo_scroll.custom_minimum_size.y = 140
+    cargo_scroll.custom_minimum_size.y = 120
     cargo_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
     v.add_child(cargo_scroll)
     _cargo_list = VBoxContainer.new()
@@ -283,6 +310,8 @@ func _build() -> void:
     _button(city_row, "Довідка (H)", show_welcome).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
     _build_modal(theme)
+    _build_garage(theme)
+    _update_product_info()
 
 
 func _build_modal(theme: Theme) -> void:
@@ -319,6 +348,169 @@ func _build_modal(theme: Theme) -> void:
     _modal_btn.add_theme_font_size_override("font_size", 16)
     _modal_btn.add_theme_stylebox_override("normal", _box(Color("#2a9d8f"), 6, 6))
     _modal_btn.add_theme_stylebox_override("hover", _box(Color("#34b3a4"), 6, 6))
+
+
+func _build_garage(theme: Theme) -> void:
+    _garage = ColorRect.new()
+    (_garage as ColorRect).color = Color(0, 0, 0, 0.6)
+    _garage.size = Vector2(1600, 900)
+    _garage.mouse_filter = Control.MOUSE_FILTER_STOP
+    _garage.theme = theme
+    _garage.visible = false
+    add_child(_garage)
+    var center := CenterContainer.new()
+    center.size = _garage.size
+    _garage.add_child(center)
+    var panel := PanelContainer.new()
+    var style := _box(Color("#1e222a"), 22, 12)
+    style.border_color = Color("#ffe066")
+    style.set_border_width_all(2)
+    panel.add_theme_stylebox_override("panel", style)
+    center.add_child(panel)
+    var v := VBoxContainer.new()
+    v.custom_minimum_size = Vector2(760, 0)
+    v.add_theme_constant_override("separation", 6)
+    panel.add_child(v)
+    _garage_box = VBoxContainer.new()
+    _garage_box.add_theme_constant_override("separation", 6)
+    v.add_child(_garage_box)
+    _garage_msg = _label(v, "", 14)
+    _garage_msg.add_theme_color_override("font_color", Color("#ff6b6b"))
+    var close := _button(v, "Закрити", close_garage)
+    close.custom_minimum_size = Vector2(200, 40)
+    close.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+    close.add_theme_stylebox_override("normal", _box(Color("#2a9d8f"), 6, 6))
+    close.add_theme_stylebox_override("hover", _box(Color("#34b3a4"), 6, 6))
+
+
+func open_garage() -> void:
+    if not robot.is_home():
+        _show_msg("Гараж доступний, коли робот на базі")
+        return
+    _garage_msg.text = ""
+    _refresh_garage()
+    _garage.visible = true
+    Engine.time_scale = 0.0
+
+
+func close_garage() -> void:
+    _garage.visible = false
+    _apply_speed()
+
+
+func _refresh_garage() -> void:
+    for c in _garage_box.get_children():
+        c.queue_free()
+    var head := HBoxContainer.new()
+    _garage_box.add_child(head)
+    var t := _label(head, "ГАРАЖ", 24)
+    t.add_theme_color_override("font_color", Color("#ffe066"))
+    t.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _label(head, "Гаманець: %d грн" % Garage.money, 18).add_theme_color_override("font_color", Color("#ffe066"))
+    var s := Garage.stats()
+    var cur := _label(_garage_box, "Зараз: %s · %.0f кг · %d відсіків · %.1f км/год · %s%s" % [
+        s["name"], s["capacity"], s["slots"], s["speed"], "заряду на %.1f км" % _range_km(s["drain"]),
+        ("" if not (s["thermo"] or s["safe"]) else " · " + " + ".join(_extras(s)))], 13)
+    cur.modulate = Color(0.75, 0.9, 1.0)
+
+    _section(_garage_box, "Моделі роботів")
+    for id in Garage.MODEL_ORDER:
+        var m: Dictionary = Garage.MODELS[id]
+        var row := HBoxContainer.new()
+        _garage_box.add_child(row)
+        var sw := TextureRect.new()
+        sw.texture = _swatch(Color(m["color"]))
+        sw.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+        row.add_child(sw)
+        var info := VBoxContainer.new()
+        info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        info.add_theme_constant_override("separation", 0)
+        row.add_child(info)
+        _label(info, m["name"], 15)
+        var extra := " · термобокс + сейф" if m["thermo"] else ""
+        var l := _label(info, "%.0f кг · %d відс. · %.1f км/год · заряду на %.1f км%s — %s" % [
+            m["capacity"], m["slots"], m["speed"], _range_km(m["drain"]), extra, m["desc"]], 12)
+        l.modulate = Color(1, 1, 1, 0.7)
+        var b: Button
+        if id == Garage.model:
+            b = _button(row, "Обрано", func() -> void: pass)
+            b.disabled = true
+        elif Garage.owned.has(id):
+            b = _button(row, "Обрати", func() -> void: _garage_model(id))
+        else:
+            b = _button(row, "Купити · %d грн" % m["price"], func() -> void: _garage_model(id))
+            b.disabled = Garage.money < int(m["price"])
+        b.custom_minimum_size = Vector2(170, 34)
+
+    _section(_garage_box, "Покращення (діють на будь-яку модель)")
+    for id in Garage.UPGRADE_ORDER:
+        var u: Dictionary = Garage.UPGRADES[id]
+        var row := HBoxContainer.new()
+        _garage_box.add_child(row)
+        var lv := Garage.level(id)
+        var mx := Garage.max_level(id)
+        var dots := ""
+        for i in mx:
+            dots += "●" if i < lv else "○"
+        var name_l := _label(row, "%s  %s" % [u["name"], dots], 15)
+        name_l.custom_minimum_size.x = 230
+        var d := _label(row, u["desc"], 12)
+        d.modulate = Color(1, 1, 1, 0.7)
+        d.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        var price := Garage.upgrade_price(id)
+        var built_in: bool = (id == "thermo" and s["thermo"] and lv == 0) or (id == "safe" and s["safe"] and lv == 0)
+        var b: Button
+        if price < 0:
+            b = _button(row, "Максимум", func() -> void: pass)
+            b.disabled = true
+        elif built_in:
+            b = _button(row, "Є в моделі", func() -> void: pass)
+            b.disabled = true
+        else:
+            b = _button(row, ("Купити" if mx == 1 else "Покращити") + " · %d грн" % price, func() -> void:
+                _garage_result(Garage.buy_upgrade(id)))
+            b.disabled = Garage.money < price
+        b.custom_minimum_size = Vector2(170, 32)
+
+    var hint := _label(_garage_box, "Гроші заробляються доставками: термінові +30%, гаряча їжа вчасно +50%. Прогрес зберігається.", 12)
+    hint.modulate = Color(1, 1, 1, 0.55)
+
+
+func _garage_model(id: String) -> void:
+    if id != Garage.model and not robot.pending().is_empty():
+        _garage_msg.text = "Щоб змінити модель, спершу розвантаж робота (кнопка «Очистити»)"
+        return
+    _garage_result(Garage.buy_or_select_model(id))
+
+
+func _garage_result(err: String) -> void:
+    _garage_msg.text = err
+    if err == "":
+        robot.apply_stats()
+        var s := Garage.stats()
+        GameLog.add("[color=#ffe066]Гараж:[/color] %s — %.0f кг, %d відсіків, залишок %d грн" % [s["name"], s["capacity"], s["slots"], Garage.money])
+    _refresh_garage()
+
+
+## Швидкість у інтерфейсі: 1 клітинка за секунду симуляції ≈ 1 км/год реального робота.
+func _range_km(drain: float) -> float:
+    return 100.0 / drain * map.meters_per_cell / 1000.0
+
+
+func _extras(s: Dictionary) -> Array[String]:
+    var e: Array[String] = []
+    if s["thermo"]:
+        e.append("термобокс")
+    if s["safe"]:
+        e.append("сейф")
+    return e
+
+
+func _update_product_info() -> void:
+    if selected_product.is_empty():
+        _product_info.text = "Наведи на товар, щоб побачити деталі. Сірі товари потребують покращень у гаражі."
+    else:
+        _product_info.text = Catalog.describe(selected_product)
 
 
 func _show_modal(bbcode: String, button_text := "OK") -> void:
@@ -403,7 +595,8 @@ func _on_trip_finished(s: Dictionary) -> void:
     if saved > 0:
         t += "Оптимізація маршруту зекономила:  [b][color=#7ee081]%d м (%d%%)[/color][/b]\n" % [roundi(saved * map.meters_per_cell), roundi(100.0 * saved / maxf(1.0, s["naive"]))]
     t += "Перепланувань у дорозі:  [b]%d[/b]\n" % s["replans"]
-    t += "Витрачено заряду:  [b]%.0f%%[/b]" % s["battery_used"]
+    t += "Витрачено заряду:  [b]%.0f%%[/b]\n" % s["battery_used"]
+    t += "Зароблено:  [b][color=#ffe066]%d грн[/color][/b]   (у гаманці %d грн — заглянь у гараж)" % [s.get("earned", 0), Garage.money]
 
     if int(s["delivered"]) > 0:
         var e: Dictionary = Economics.compare(float(s["cells"]), int(s["delivered"]), float(s["battery_used"]))
@@ -473,6 +666,11 @@ func _show_msg(t: String) -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
+        if _garage.visible:
+            if event.keycode in [KEY_ESCAPE, KEY_G]:
+                close_garage()
+                get_viewport().set_input_as_handled()
+            return
         if _modal.visible:
             if event.keycode in [KEY_SPACE, KEY_ENTER, KEY_KP_ENTER, KEY_ESCAPE, KEY_H]:
                 _close_modal()
@@ -495,6 +693,8 @@ func _unhandled_input(event: InputEvent) -> void:
                 show_welcome()
             KEY_R:
                 add_random(5)
+            KEY_G:
+                open_garage()
             KEY_ESCAPE:
                 select_house(null)
 
@@ -507,7 +707,14 @@ func _process(_delta: float) -> void:
     _battery_bar.value = robot.battery
     var fill := _battery_bar.get_theme_stylebox("fill") as StyleBoxFlat
     fill.bg_color = Color("#2a9d8f") if robot.battery > 50 else (Color("#e9a23b") if robot.battery > 20 else Color("#e63946"))
-    _load_label.text = "Вантаж: %.1f / %.0f кг   ·   відсіки: %d / %d" % [robot.load_kg(), robot.capacity_kg, robot.pending().size(), robot.max_slots]
+    _load_label.text = "Вантаж: %.1f / %.0f кг   ·   відсіки: %d / %d" % [robot.load_kg(), robot.capacity_kg, robot.slots_used(), robot.max_slots]
+    _model_label.text = "Модель: " + robot.model_name
+    _money_label.text = "%d грн " % Garage.money
+    for b in _product_buttons:
+        var p: Dictionary = b.get_meta("product")
+        var ok: bool = (not p["cold"] or robot.has_thermo) and (not p["safe"] or robot.has_safe) \
+            and float(p["weight"]) <= robot.capacity_kg and int(p["slots"]) <= robot.max_slots
+        b.modulate = Color.WHITE if ok else Color(1, 1, 1, 0.4)
     match selected_houses.size():
         0:
             _addr_label.text = "Клікни на будинок на карті.\nCtrl + клік — обрати кілька адрес."
@@ -539,7 +746,7 @@ func _process(_delta: float) -> void:
 
     var avg := robot.delivery_time_sum / robot.delivered_total if robot.delivered_total > 0 else 0.0
     var eco := "\nЕкономія проти кур'єра на авто: %.0f грн, CO2: %.1f кг" % [_saved_total, _co2_total] if _saved_total > 0.0 else ""
-    _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %.1f км\nПерепланувань: %d   Світлофорів: %d   Підзарядок: %d" % [
+    _stats_label.text = "Зароблено всього: %d грн\n" % Garage.earned_total + "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %.1f км\nПерепланувань: %d   Світлофорів: %d   Підзарядок: %d" % [
         robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total * map.meters_per_cell / 1000.0, robot.replans, robot.red_stops, robot.charge_stops] + eco
 
     if _msg_time > 0.0:

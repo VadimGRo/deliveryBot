@@ -3,6 +3,7 @@ extends Node2D
 
 static var city_seed := 7
 static var welcome_shown := false
+static var garage_loaded := false
 
 var map: CityMap
 var traffic: Traffic
@@ -31,6 +32,21 @@ func _ready() -> void:
     GameLog.clear()
     Engine.time_scale = 1.0
 
+    var args := OS.get_cmdline_user_args()
+    _autotest = args.has("--autotest")
+    for a in args:
+        if a.begins_with("--screenshot="):
+            _screenshot_path = a.substr(13)
+    if is_auto_mode() or args.has("--welcome"):
+        Garage.persist = false   # тести не чіпають збережений прогрес гравця
+        if _screenshot_path != "":
+            Garage.owned = ["mini", "pro"]
+            Garage.model = "pro"
+            Garage.money = 1840
+    elif not garage_loaded:
+        garage_loaded = true
+        Garage.load_progress()
+
     map = CityMap.new()
     map.position = Vector2(10, 10)
     add_child(map)
@@ -55,12 +71,6 @@ func _ready() -> void:
     ui.setup(self)
 
     GameLog.add("Карта: %s — %d адрес. Клікни на будинок (Ctrl+клік — кілька), обери товар і завантаж робота." % [map.city_name, map.houses.size()])
-
-    var args := OS.get_cmdline_user_args()
-    _autotest = args.has("--autotest")
-    for a in args:
-        if a.begins_with("--screenshot="):
-            _screenshot_path = a.substr(13)
 
     if (not welcome_shown and not is_auto_mode()) or args.has("--welcome"):
         welcome_shown = true
@@ -150,8 +160,9 @@ func _process(delta: float) -> void:
         var before := _screenshot_wait
         _screenshot_wait += delta
         if before < 1.0 and _screenshot_wait >= 1.0 and not OS.get_cmdline_user_args().has("--welcome"):
-            for i in 6:
-                robot.add_order(Catalog.products[i % 4 + (2 if i % 2 else 0)], map.houses[(i * 37 + 11) % map.houses.size()], i < 2)
+            var demo := [0, 8, 3, 5, 11, 9]
+            for i in demo.size():
+                robot.add_order(Catalog.products[demo[i]], map.houses[(i * 37 + 11) % map.houses.size()], i < 2)
             ui.select_house(map.houses[3])
             ui.toggle_house(map.houses[40])
             ui.toggle_house(map.houses[120])
@@ -176,7 +187,8 @@ func _run_autotest() -> void:
             if added >= 10:
                 break
             var h := map.houses[randi() % map.houses.size()]
-            if robot.add_order(Catalog.products[randi() % 4 + 1], h, added < 3) == "":
+            var light := [1, 2, 4, 6]   # товари, які бере стартовий робот без покращень
+            if robot.add_order(Catalog.products[light[randi() % light.size()]], h, added < 3) == "":
                 added += 1
         robot.cargo_changed.connect(func() -> void:
             for o in robot.cargo:
@@ -193,9 +205,9 @@ func _run_autotest() -> void:
                 last_urgent = maxf(last_urgent, v[1])
             else:
                 first_normal = minf(first_normal, v[1])
-        print("AUTOTEST done: delivered=%d failed=%d replans=%d cells=%d battery=%.0f cargo_left=%d urgent_first=%s" % [
+        print("AUTOTEST done: delivered=%d failed=%d replans=%d cells=%d battery=%.0f cargo_left=%d earned=%d urgent_first=%s" % [
             robot.delivered_total, robot.failed_total, robot.replans, robot.cells_total, robot.battery, robot.cargo.size(),
-            str(last_urgent <= first_normal)])
+            robot.earned_trip, str(last_urgent <= first_normal)])
         get_tree().quit()
     elif GameLog.sim_time > 600.0:
         print("AUTOTEST TIMEOUT: status=", robot.status)
