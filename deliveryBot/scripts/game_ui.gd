@@ -54,7 +54,8 @@ func show_welcome() -> void:
 
 Ви — оператор складу. Завантажте в робота товари й вкажіть адреси.
 Далі робот [b]усе робить сам[/b]: будує маршрут, об'їжджає машини,
-пішоходів і ремонти доріг, розвозить замовлення й повертається на базу.
+пішоходів і ремонти доріг, стоїть на червоне світло, сам заїжджає
+на підзарядку, розвозить замовлення й повертається на базу.
 
 [b]Як грати[/b]
   1. [color=#ffe066]ЛКМ[/color] по будинку — обрати адресу
@@ -238,7 +239,7 @@ func _build() -> void:
     var cb_row := HBoxContainer.new()
     sv.add_child(cb_row)
     var traffic_cb := CheckBox.new()
-    traffic_cb.text = "Машини та пішоходи"
+    traffic_cb.text = "Трафік"
     traffic_cb.button_pressed = true
     traffic_cb.focus_mode = Control.FOCUS_NONE
     traffic_cb.toggled.connect(func(on: bool) -> void:
@@ -249,11 +250,18 @@ func _build() -> void:
     cb_row.add_child(traffic_cb)
 
     var rw_cb := CheckBox.new()
-    rw_cb.text = "Ремонти доріг"
+    rw_cb.text = "Ремонти"
     rw_cb.button_pressed = true
     rw_cb.focus_mode = Control.FOCUS_NONE
     rw_cb.toggled.connect(func(on: bool) -> void: map.random_roadworks = on)
     cb_row.add_child(rw_cb)
+
+    var tl_cb := CheckBox.new()
+    tl_cb.text = "Світлофори"
+    tl_cb.button_pressed = true
+    tl_cb.focus_mode = Control.FOCUS_NONE
+    tl_cb.toggled.connect(func(on: bool) -> void: map.traffic_lights = on)
+    cb_row.add_child(tl_cb)
 
     var city_row := HBoxContainer.new()
     sv.add_child(city_row)
@@ -439,12 +447,14 @@ func _process(_delta: float) -> void:
     _load_label.text = "Вантаж: %.1f / %.0f кг   ·   відсіки: %d / %d" % [robot.load_kg(), robot.capacity_kg, robot.pending().size(), robot.max_slots]
     _addr_label.text = selected_house.address() if selected_house else "Клікни на будинок на карті"
     _start_btn.disabled = not robot.is_home()
-    _recall_btn.visible = not robot.is_home() and not robot.going_home
+    _recall_btn.visible = robot.can_recall()
 
     if robot.is_home() and not robot.preview.is_empty():
         var pv := robot.preview
         var t := "План: %d адрес, ~%d клітинок (без оптимізації %d), ~%d с. Потрібно ~%.0f%% заряду." % [
             pv["doors"].size(), pv["length"], pv["naive"], int(pv["eta"]), robot.energy_needed()]
+        if not robot.enough_for_whole_trip():
+            t += " Робот підзарядиться посеред рейсу."
         if int(pv["unreachable"]) > 0:
             t += " Відрізано перешкодами: %d." % pv["unreachable"]
         _plan_label.text = t
@@ -454,8 +464,8 @@ func _process(_delta: float) -> void:
         _plan_label.text = ""
 
     var avg := robot.delivery_time_sum / robot.delivered_total if robot.delivered_total > 0 else 0.0
-    _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %d кл.\nПерепланувань маршруту: %d" % [
-        robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total, robot.replans]
+    _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %d кл.\nПерепланувань: %d   Світлофорів: %d   Підзарядок: %d" % [
+        robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total, robot.replans, robot.red_stops, robot.charge_stops]
 
     if _msg_time > 0.0:
         _msg_time -= real_delta

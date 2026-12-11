@@ -7,7 +7,7 @@ extends Node2D
 signal cargo_changed
 signal trip_finished(summary: Dictionary)
 
-enum State { AT_BASE, PLANNING, DRIVING, WAITING, DELIVERING }
+enum State { AT_BASE, PLANNING, DRIVING, WAITING, DELIVERING, CHARGING }
 
 const ID := "robot"
 
@@ -51,6 +51,11 @@ var _trip_replans := 0
 var _trip_battery_start := 0.0
 var _trip_plan := {}
 var _recalled := false
+var _recharge := false              # рейс перервано на підзарядку
+var _charge_target := 100.0
+var _at_red := false
+var _sensor_cell := Vector2i(-999, -999)
+var _sensor_kind := 0               # 0 — нічого, 1 — перешкода, 2 — червоне світло
 
 var preview := {}                    # попередній план, поки робот на базі
 
@@ -60,6 +65,8 @@ var trips := 0
 var replans := 0
 var cells_total := 0
 var delivery_time_sum := 0.0
+var red_stops := 0
+var charge_stops := 0
 
 
 func setup(m: CityMap) -> void:
@@ -209,6 +216,7 @@ func plan_route(from: Vector2i, doors: Array[Vector2i]) -> Dictionary:
         "unreachable": unreachable.size(),
         "line": line,
         "eta": length / speed + ordered.size() * 0.8,
+        "first_need": 0.0 if order.is_empty() else (mat[0][order[0]] + mat[order[0]][0]) * drain_per_cell * 1.15,
     }
 
 
@@ -226,12 +234,20 @@ func can_start() -> String:
     _update_preview()
     if int(preview["unreachable"]) == _pending_doors().size():
         return "Усі адреси зараз відрізані перешкодами"
-    var need := energy_needed()
-    if need > 100.0:
-        return "Маршрут задовгий для одного заряду (~%.0f%%). Розбий замовлення на кілька рейсів." % need
-    if battery < need:
-        return "Мало заряду: потрібно ~%.0f%%, є %.0f%%. Зарядка ще ~%d с." % [need, battery, ceili((need - battery) / charge_per_sec)]
+    var first_need: float = preview["first_need"]
+    if battery < first_need:
+        return "Мало заряду навіть до першої адреси: потрібно ~%.0f%%, є %.0f%%. Зарядка ще ~%d с." % [
+            first_need, battery, ceili((first_need - battery) / charge_per_sec)]
     return ""
+
+
+## Чи вистачить заряду на весь рейс без підзарядки.
+func enough_for_whole_trip() -> bool:
+    return battery >= energy_needed()
+
+
+func can_recall() -> bool:
+    return not is_home() and (not going_home or _recharge)
 
 
 ## Старт рейсу. Повертає текст помилки або "".
@@ -257,6 +273,8 @@ func start_trip() -> String:
     if int(preview["unreachable"]) > 0:
         msg += ", [color=#ffb347]%d адрес зараз відрізано[/color]" % preview["unreachable"]
     GameLog.add(msg)
+    if not enough_for_whole_trip():
+        GameLog.add("[color=#ffd166]Заряду (%.0f%%) на весь маршрут (~%.0f%%) не вистачить — робот сам заїде на підзарядку посеред рейсу.[/color]" % [battery, energy_needed()])
     state = State.PLANNING
     status = "Планую маршрут..."
     _timer = 0.7
@@ -266,7 +284,7 @@ func start_trip() -> String:
 
 ## Гравець відкликає робота: недоставлені замовлення повертаються на базу.
 func recall() -> void:
-    if is_home() or going_home:
+    if not can_recall():
         return
     _recalled = true
     stops.clear()
@@ -297,6 +315,12 @@ func _process(delta: float) -> void:
             if _timer <= 0.0:
                 _deliver_here()
                 _next_leg()
+        State.CHARGING:
+            battery = minf(100.0, battery + charge_per_sec * delta)
+            status = "Підзаряджаюсь посеред рейсу: %.0f%% → %.0f%%" % [battery, _charge_target]
+            if battery >= _charge_target - 0.01:
+                GameLog.add("Заряджено до %.0f%% — продовжую рейс (%d адрес)" % [battery, stops.size()])
+                _next_leg()
         State.DRIVING, State.WAITING:
             _drive(delta)
     queue_redraw()
@@ -307,6 +331,8 @@ func _next_leg() -> void:
     _wait_time = 0.0
     _blocked_time = 0.0
     _retry = 0.0
+    _recharge = false
+    _sensor_kind = 0
     if stops.is_empty():
         going_home = true
         goal = map.base_cell
@@ -315,6 +341,19 @@ func _next_leg() -> void:
         going_home = false
         goal = stops.pop_front()
         _leg_status = "Везу на " + _door_label(goal)
+        # Чи вистачить заряду доїхати до адреси і потім повернутися на базу?
+        if cell != map.base_cell:
+            var field := Pathfinder.distance_field(goal, map.is_drivable)
+            if field.has(cell) and field.has(map.base_cell):
+                var need: float = (int(field[cell]) + int(field[map.base_cell])) * drain_per_cell * 1.1
+                if battery < need:
+                    stops.push_front(goal)
+                    going_home = true
+                    _recharge = true
+                    goal = map.base_cell
+                    charge_stops += 1
+                    _leg_status = "Їду на підзарядку"
+                    GameLog.add("[color=#ffd166]Заряду (%.0f%%) не вистачить до наступної адреси й назад (~%.0f%%) — їду на підзарядку[/color]" % [battery, need])
     status = _leg_status
     state = State.DRIVING
 
@@ -359,12 +398,26 @@ func _drive(delta: float) -> void:
             _on_blocked(delta)
             return
 
-    # 2) Наступна клітинка зайнята машиною/пішоходом — чекаємо, потім об'їжджаємо.
+    # 2) Світлофор: на червоне стоїмо (об'їжджати не треба — скоро буде зелене).
     var nxt := path[0]
+    if map.is_red_for(nxt, nxt - cell):
+        state = State.WAITING
+        status = "Червоне світло — чекаю"
+        _sensor_cell = nxt
+        _sensor_kind = 2
+        if not _at_red:
+            _at_red = true
+            red_stops += 1
+        return
+    _at_red = false
+
+    # 3) Наступна клітинка зайнята машиною/пішоходом — чекаємо, потім об'їжджаємо.
     if map.is_occupied_by_other(nxt, ID):
         state = State.WAITING
         _wait_time += delta
         status = "Чекаю: на дорозі перешкода"
+        _sensor_cell = nxt
+        _sensor_kind = 1
         if _wait_time >= wait_before_detour:
             var old_len := path.size()
             if _replan({nxt: true}) and path.size() <= old_len + 8:
@@ -376,9 +429,10 @@ func _drive(delta: float) -> void:
                 _wait_time = wait_before_detour * 0.5
         return
 
-    # 3) Їдемо на наступну клітинку.
+    # 4) Їдемо на наступну клітинку.
     state = State.DRIVING
     status = _leg_status
+    _sensor_kind = 0
     _wait_time = 0.0
     map.reserve(nxt, ID)
     _from = cell
@@ -428,7 +482,13 @@ func _replan(avoid: Dictionary) -> bool:
 
 
 func _arrive() -> void:
-    if going_home:
+    if going_home and _recharge:
+        state = State.CHARGING
+        var rest := plan_route(cell, stops)
+        _charge_target = minf(100.0, int(rest["length"]) * drain_per_cell * 1.2 + 5.0)
+        _charge_target = maxf(maxf(_charge_target, 60.0), battery)
+        GameLog.add("На зарядці: заряджаюсь до %.0f%%, щоб розвезти решту" % _charge_target)
+    elif going_home:
         _finish_trip()
     else:
         state = State.DELIVERING
@@ -522,10 +582,22 @@ func _draw() -> void:
         draw_circle(c, 11, ring, false, 2.0, true)
         draw_string(ThemeDB.fallback_font, c + Vector2(-20, 5), str(i + 1), HORIZONTAL_ALIGNMENT_CENTER, 40, 13, Color.WHITE)
 
+    # «сенсори»: зона огляду попереду і те, що зупинило робота
+    if state in [State.DRIVING, State.WAITING]:
+        var cone := PackedVector2Array([pos])
+        for k in 7:
+            cone.append(pos + Vector2.from_angle(heading - 0.6 + k * 0.2) * 52.0)
+        draw_colored_polygon(cone, Color(0.3, 0.9, 1.0, 0.10))
+    if state == State.WAITING and _sensor_kind != 0:
+        var r := Rect2(Vector2(_sensor_cell) * CityMap.CELL, Vector2(CityMap.CELL, CityMap.CELL)).grow(-2)
+        draw_rect(r, Color("#ff4d4d") if _sensor_kind == 1 else Color("#ffd166"), false, 3.0)
+
     # сам робот
     var body := Color("#e8f1f5")
     if state == State.WAITING:
         body = Color("#ffd166")
+    elif state == State.CHARGING:
+        body = Color("#9fd3f0")
     draw_set_transform(pos, heading)
     draw_rect(Rect2(-12, -15, 9, 5), Color("#1e222a"))
     draw_rect(Rect2(3, -15, 9, 5), Color("#1e222a"))

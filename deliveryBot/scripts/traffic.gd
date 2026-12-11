@@ -109,6 +109,10 @@ func _step(a: Agent, delta: float) -> void:
         return
 
     var nxt := a.cell + choice
+    if map.is_red_for(nxt, choice):
+        a.dir = choice
+        a.pause = 0.25   # стоїть на червоне
+        return
     map.reserve(nxt, a.id)
     a.from = a.cell
     a.cell = nxt

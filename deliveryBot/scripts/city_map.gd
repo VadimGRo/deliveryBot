@@ -33,6 +33,13 @@ var _rw_timer := 6.0
 ## Хто зараз займає клітинку дороги: клітинка -> id ("robot" або "a12").
 var occupied := {}
 
+## Світлофори на частині перехресть: клітинка -> зсув фази (с).
+## Фаза: половину періоду зелене по горизонталі, половину — по вертикалі.
+var lights := {}
+var traffic_lights := true
+const LIGHT_PERIOD := 9.0
+var _light_t := 0.0
+
 var selected_house: House = null
 var hover_cell := Vector2i(-1, -1)
 var robot: Node = null          # Robot, для малювання маркерів замовлень
@@ -64,6 +71,15 @@ func generate(seed_value: int) -> void:
         for x in W:
             if is_road(Vector2i(x, y)):
                 road_cells.append(Vector2i(x, y))
+
+    # світлофори — окремий генератор, щоб не змінювати розташування будинків
+    lights.clear()
+    var lrng := RandomNumberGenerator.new()
+    lrng.seed = seed_value * 31 + 5
+    for c in road_cells:
+        if c.x % 3 == 0 and c.y % 3 == 0 and c.x > 0 and c.y > 0 and c.x < W - 1 and c.y < H - 1:
+            if not near_base(c, 3) and lrng.randf() < 0.35:
+                lights[c] = lrng.randf() * LIGHT_PERIOD
 
     parks.clear()
     houses.clear()
@@ -111,6 +127,18 @@ func has_roadworks(c: Vector2i) -> bool:
 ## Чи може робот/транспорт у принципі проїхати клітинкою (без урахування трафіку).
 func is_drivable(c: Vector2i) -> bool:
     return is_road(c) and not roadworks.has(c)
+
+
+## Чи зелене світло для руху по горизонталі на перехресті c.
+func horizontal_green(c: Vector2i) -> bool:
+    return fmod(_light_t + float(lights[c]), LIGHT_PERIOD) < LIGHT_PERIOD * 0.5
+
+
+## Чи горить червоне для того, хто в'їжджає в клітинку c у напрямку dir.
+func is_red_for(c: Vector2i, dir: Vector2i) -> bool:
+    if not traffic_lights or not lights.has(c):
+        return false
+    return (dir.x != 0) != horizontal_green(c)
 
 
 func near_base(c: Vector2i, r: int) -> bool:
@@ -176,6 +204,7 @@ func toggle_roadworks(c: Vector2i) -> void:
 
 
 func _process(delta: float) -> void:
+    _light_t += delta
     for c in roadworks.keys():
         var left: float = roadworks[c]
         if left < 0.0:
@@ -283,7 +312,33 @@ func _draw() -> void:
     for c in roadworks:
         _draw_roadworks(c, roadworks[c])
 
+    if traffic_lights:
+        for c in lights:
+            _draw_light(c)
+
     _draw_order_pins()
+
+
+func _draw_light(c: Vector2i) -> void:
+    var ctr := cell_center(c)
+    var hg := horizontal_green(c)
+    var phase := fmod(_light_t + float(lights[c]), LIGHT_PERIOD * 0.5)
+    var yellow := phase > LIGHT_PERIOD * 0.5 - 1.0
+    var green_col := Color("#ffd166") if yellow else Color("#57e389")
+    var red_col := Color("#ff4d4d")
+    var h_col := green_col if hg else red_col
+    var v_col := red_col if hg else green_col
+    # стоп-лінії: ліворуч/праворуч — для руху по горизонталі, згори/знизу — по вертикалі
+    var e := CELL * 0.5 - 3.0
+    var l := 12.0
+    for sx in [-1.0, 1.0]:
+        var x: float = ctr.x + sx * e
+        draw_line(Vector2(x, ctr.y - l), Vector2(x, ctr.y + l), Color(0.05, 0.05, 0.07), 7.0)
+        draw_line(Vector2(x, ctr.y - l + 1), Vector2(x, ctr.y + l - 1), h_col, 4.0)
+    for sy in [-1.0, 1.0]:
+        var y: float = ctr.y + sy * e
+        draw_line(Vector2(ctr.x - l, y), Vector2(ctr.x + l, y), Color(0.05, 0.05, 0.07), 7.0)
+        draw_line(Vector2(ctr.x - l + 1, y), Vector2(ctr.x + l - 1, y), v_col, 4.0)
 
 
 func _draw_base(r: Rect2) -> void:
@@ -377,6 +432,8 @@ func _draw_overlay() -> void:
         lines.append("вул. " + street_name(hover_cell))
         if hover_cell == base_cell:
             lines.append("Зарядна станція бази")
+        elif lights.has(hover_cell) and traffic_lights:
+            lines.append("Перехрестя зі світлофором")
         elif roadworks.has(hover_cell):
             lines.append("ПКМ — прибрати перешкоду")
         else:
