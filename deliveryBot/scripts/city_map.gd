@@ -3,7 +3,7 @@ extends Node2D
 ## Місто-сітка: дороги, квартали з будинками, парки, база робота, дорожні роботи.
 ## Дороги проходять по кожній третій клітинці, між ними квартали 2×2.
 
-signal house_clicked(house: House)
+signal house_clicked(house: House, quick: bool)
 
 const CELL := 40
 const H_STREETS: Array[String] = ["Садова", "Шевченка", "Лесі Українки", "Франка", "Соборна", "Липова", "Миру", "Козацька"]
@@ -232,7 +232,7 @@ func _unhandled_input(event: InputEvent) -> void:
         if not in_bounds(c):
             return
         if event.button_index == MOUSE_BUTTON_LEFT and house_by_cell.has(c):
-            house_clicked.emit(house_by_cell[c])
+            house_clicked.emit(house_by_cell[c], event.shift_pressed)
             get_viewport().set_input_as_handled()
         elif event.button_index == MOUSE_BUTTON_RIGHT and is_road(c):
             toggle_roadworks(c)
@@ -357,7 +357,7 @@ func _draw_order_pins() -> void:
         for i in list.size():
             var o: Order = list[i]
             var p := base_p + Vector2(-i * 9, 0)
-            draw_circle(p, 6, Color(0, 0, 0, 0.5))
+            draw_circle(p, 6, Color("#ff8fab") if o.urgent else Color(0, 0, 0, 0.5))
             draw_circle(p, 5, o.product_color() if o.status == Order.Status.PENDING else Color(0.5, 0.5, 0.5))
 
 
@@ -371,8 +371,8 @@ func _draw_overlay() -> void:
         if robot != null:
             for o: Order in robot.cargo:
                 if o.house == h and o.status == Order.Status.PENDING:
-                    lines.append("  чекає: " + o.product_name())
-        lines.append("ЛКМ — обрати адресу")
+                    lines.append("  чекає: " + o.product_name() + (" (терміново)" if o.urgent else ""))
+        lines.append("ЛКМ — обрати,  Shift+ЛКМ — завантажити")
     elif is_road(hover_cell):
         lines.append("вул. " + street_name(hover_cell))
         if hover_cell == base_cell:

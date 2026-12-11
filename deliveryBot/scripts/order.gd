@@ -8,6 +8,8 @@ var id: int
 var product: Dictionary
 var house: House
 var status: Status = Status.PENDING
+var urgent := false
+var delivered_at := -1.0   # секунд від початку рейсу
 
 
 func weight() -> float:

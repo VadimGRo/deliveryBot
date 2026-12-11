@@ -5,6 +5,7 @@ extends Node2D
 ## перешкоди, переплановує маршрут, розвозить усі замовлення і повертається на базу.
 
 signal cargo_changed
+signal trip_finished(summary: Dictionary)
 
 enum State { AT_BASE, PLANNING, DRIVING, WAITING, DELIVERING }
 
@@ -27,6 +28,7 @@ var cargo: Array[Order] = []
 var cell: Vector2i
 var pos: Vector2
 var heading := 0.0
+var _target_heading := 0.0
 var _from: Vector2i
 var _moving := false
 var _move_t := 0.0
@@ -44,6 +46,11 @@ var _deferred := {}
 var _order_seq := 0
 var _trip_cells := 0
 var _trip_delivered := 0
+var _trip_time := 0.0
+var _trip_replans := 0
+var _trip_battery_start := 0.0
+var _trip_plan := {}
+var _recalled := false
 
 var preview := {}                    # попередній план, поки робот на базі
 
@@ -52,6 +59,7 @@ var failed_total := 0
 var trips := 0
 var replans := 0
 var cells_total := 0
+var delivery_time_sum := 0.0
 
 
 func setup(m: CityMap) -> void:
@@ -84,7 +92,7 @@ func load_kg() -> float:
 # ================================================================ завантаження на базі
 
 ## Повертає текст помилки або "" при успіху.
-func add_order(product: Dictionary, house: House) -> String:
+func add_order(product: Dictionary, house: House, urgent := false) -> String:
     if not is_home():
         return "Робот зараз у рейсі — дочекайся повернення"
     if house == null:
@@ -101,6 +109,7 @@ func add_order(product: Dictionary, house: House) -> String:
     o.id = _order_seq
     o.product = product
     o.house = house
+    o.urgent = urgent
     cargo.append(o)
     _cargo_updated()
     return ""
@@ -133,6 +142,14 @@ func _pending_doors() -> Array[Vector2i]:
     return doors
 
 
+func _urgent_doors() -> Dictionary:
+    var res := {}
+    for o in pending():
+        if o.urgent:
+            res[o.house.door] = true
+    return res
+
+
 func _update_preview() -> void:
     var doors := _pending_doors()
     preview = {} if doors.is_empty() else plan_route(cell, doors)
@@ -151,24 +168,47 @@ func plan_route(from: Vector2i, doors: Array[Vector2i]) -> Dictionary:
             row.append(int(field.get(nodes[j], Pathfinder.INF)))
         mat.append(row)
 
+    var urgent_doors := _urgent_doors()
     var reachable: Array[int] = []
+    var urgent: Array[int] = []
+    var normal: Array[int] = []
     var unreachable: Array[Vector2i] = []
     for i in range(1, n):
         if mat[0][i] < Pathfinder.INF:
             reachable.append(i)
+            if urgent_doors.has(nodes[i]):
+                urgent.append(i)
+            else:
+                normal.append(i)
         else:
             unreachable.append(nodes[i])
 
-    var order := RouteOptimizer.solve(mat, reachable)
+    var order := RouteOptimizer.plan(mat, urgent, normal)
     var ordered: Array[Vector2i] = []
     for i in order:
         ordered.append(nodes[i])
+
+    # повна лінія маршруту для попереднього перегляду
+    var line := PackedVector2Array([map.cell_center(from)])
+    var cur := from
+    var legs: Array[Vector2i] = ordered.duplicate()
+    legs.append(map.base_cell)
+    for target in legs:
+        var leg := Pathfinder.find_path(cur, target, map.is_drivable)
+        for k in range(1, leg.size()):
+            line.append(map.cell_center(leg[k]))
+        cur = target
+
     ordered.append_array(unreachable)   # відрізані адреси — в кінець, можливо, ремонт закінчиться
+    var length := RouteOptimizer.length(mat, order)
     return {
         "doors": ordered,
-        "length": RouteOptimizer.length(mat, order),
+        "urgent": urgent_doors,
+        "length": length,
         "naive": RouteOptimizer.length(mat, reachable),
         "unreachable": unreachable.size(),
+        "line": line,
+        "eta": length / speed + ordered.size() * 0.8,
     }
 
 
@@ -187,8 +227,10 @@ func can_start() -> String:
     if int(preview["unreachable"]) == _pending_doors().size():
         return "Усі адреси зараз відрізані перешкодами"
     var need := energy_needed()
+    if need > 100.0:
+        return "Маршрут задовгий для одного заряду (~%.0f%%). Розбий замовлення на кілька рейсів." % need
     if battery < need:
-        return "Мало заряду: потрібно ~%.0f%%, є %.0f%%. Зачекай на зарядці." % [need, battery]
+        return "Мало заряду: потрібно ~%.0f%%, є %.0f%%. Зарядка ще ~%d с." % [need, battery, ceili((need - battery) / charge_per_sec)]
     return ""
 
 
@@ -200,10 +242,18 @@ func start_trip() -> String:
     trips += 1
     _trip_cells = 0
     _trip_delivered = 0
+    _trip_time = 0.0
+    _trip_replans = replans
+    _trip_battery_start = battery
+    _trip_plan = preview.duplicate()
+    _recalled = false
     _deferred.clear()
     stops.assign(preview["doors"])
     var msg := "[b]Рейс #%d[/b]: %d замовл., %d адрес. Маршрут %d кл. (без оптимізації — %d)" % [
         trips, pending().size(), stops.size(), preview["length"], preview["naive"]]
+    var urgent_count := (preview["urgent"] as Dictionary).size()
+    if urgent_count > 0:
+        msg += ", [color=#ff8fab]термінових адрес: %d (їх першими)[/color]" % urgent_count
     if int(preview["unreachable"]) > 0:
         msg += ", [color=#ffb347]%d адрес зараз відрізано[/color]" % preview["unreachable"]
     GameLog.add(msg)
@@ -214,9 +264,23 @@ func start_trip() -> String:
     return ""
 
 
+## Гравець відкликає робота: недоставлені замовлення повертаються на базу.
+func recall() -> void:
+    if is_home() or going_home:
+        return
+    _recalled = true
+    stops.clear()
+    GameLog.add("[color=#ffb347]Робота відкликано на базу.[/color] Недоставлені посилки повернуться на склад.")
+    if state != State.DELIVERING:
+        _next_leg()
+
+
 # ================================================================ рейс
 
 func _process(delta: float) -> void:
+    if not is_home():
+        _trip_time += delta
+    heading = lerp_angle(heading, _target_heading, minf(1.0, delta * 14.0))
     match state:
         State.AT_BASE:
             if cell == map.base_cell and battery < 100.0:
@@ -320,7 +384,7 @@ func _drive(delta: float) -> void:
     _from = cell
     cell = nxt
     path.pop_front()
-    heading = Vector2(cell - _from).angle()
+    _target_heading = Vector2(cell - _from).angle()
     _moving = true
     _move_t = 0.0
 
@@ -376,10 +440,12 @@ func _deliver_here() -> void:
     for o in cargo:
         if o.status == Order.Status.PENDING and o.house.door == cell:
             o.status = Order.Status.DELIVERED
+            o.delivered_at = _trip_time
+            delivery_time_sum += _trip_time
             delivered_total += 1
             _trip_delivered += 1
             map.flash_house(o.house)
-            GameLog.add("[color=#7ee081]Доставлено:[/color] %s → %s" % [o.product_name(), o.house.address()])
+            GameLog.add("[color=#7ee081]Доставлено%s:[/color] %s → %s (за %d с)" % [" терміново" if o.urgent else "", o.product_name(), o.house.address(), int(_trip_time)])
     cargo_changed.emit()
 
 
@@ -408,11 +474,29 @@ func _finish_trip() -> void:
         msg += ". [color=#ffb347]Повернуто на базу: %d[/color] — можна відправити ще раз" % returned
     GameLog.add(msg)
     _cargo_updated()
+    trip_finished.emit({
+        "trip": trips,
+        "delivered": _trip_delivered,
+        "returned": returned,
+        "cells": _trip_cells,
+        "planned": int(_trip_plan.get("length", 0)),
+        "naive": int(_trip_plan.get("naive", 0)),
+        "time": _trip_time,
+        "battery_used": _trip_battery_start - battery,
+        "replans": replans - _trip_replans,
+        "recalled": _recalled,
+    })
 
 
 # ================================================================ малювання
 
 func _draw() -> void:
+    # попередній план рейсу (на базі)
+    if is_home() and not preview.is_empty():
+        var line: PackedVector2Array = preview["line"]
+        if line.size() > 1:
+            draw_polyline(line, Color(0.25, 0.9, 1.0, 0.35), 3.0, true)
+
     # маршрут до поточної цілі
     if state in [State.DRIVING, State.WAITING] and not path.is_empty():
         var pts := PackedVector2Array([pos])
@@ -430,10 +514,12 @@ func _draw() -> void:
         if not going_home and state != State.PLANNING:
             order.append(goal)
         order.append_array(stops)
+    var urgent := _urgent_doors()
     for i in order.size():
         var c := map.cell_center(order[i])
+        var ring := Color("#ff8fab") if urgent.has(order[i]) else Color(0.25, 0.9, 1.0)
         draw_circle(c, 11, Color(0.06, 0.07, 0.09, 0.85))
-        draw_circle(c, 11, Color(0.25, 0.9, 1.0), false, 2.0, true)
+        draw_circle(c, 11, ring, false, 2.0, true)
         draw_string(ThemeDB.fallback_font, c + Vector2(-20, 5), str(i + 1), HORIZONTAL_ALIGNMENT_CENTER, 40, 13, Color.WHITE)
 
     # сам робот

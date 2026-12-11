@@ -24,6 +24,13 @@ var _stats_label: Label
 var _log: RichTextLabel
 var _log_version := -1
 var _speed_buttons: Array[Button] = []
+var _speed := 1
+var _paused := false
+var _urgent_cb: CheckBox
+var _recall_btn: Button
+var _modal: Control
+var _modal_text: RichTextLabel
+var _modal_btn: Button
 
 const PANEL_X := 1145.0
 const ACCENT := Color("#4cc9f0")
@@ -35,9 +42,29 @@ func setup(m: Node) -> void:
     robot = m.robot
     traffic = m.traffic
     _build()
-    map.house_clicked.connect(select_house)
+    map.house_clicked.connect(_on_house_clicked)
     robot.cargo_changed.connect(_refresh_cargo)
+    robot.trip_finished.connect(_on_trip_finished)
     _refresh_cargo()
+
+
+func show_welcome() -> void:
+    _show_modal("""[font_size=26][color=#4cc9f0][b]РОБОТ-КУР'ЄР[/b][/color][/font_size]
+[color=#aab4c3]Симулятор автономної доставки посилок містом[/color]
+
+Ви — оператор складу. Завантажте в робота товари й вкажіть адреси.
+Далі робот [b]усе робить сам[/b]: будує маршрут, об'їжджає машини,
+пішоходів і ремонти доріг, розвозить замовлення й повертається на базу.
+
+[b]Як грати[/b]
+  1. [color=#ffe066]ЛКМ[/color] по будинку — обрати адресу
+  2. Обрати товар праворуч → [color=#ffe066]«Завантажити в робота»[/color]
+       ([color=#ffe066]Shift + ЛКМ[/color] по будинку — завантажити одразу)
+  3. [color=#ffe066]Пробіл[/color] — відправити в рейс
+
+[b]Під час рейсу[/b]
+  [color=#ffe066]ПКМ[/color] по дорозі — перекрити її й подивитися, як робот об'їде
+  [color=#ffe066]P[/color] — пауза,  [color=#ffe066]1–4[/color] — швидкість,  [color=#ffe066]H[/color] — ця довідка""", "Почати")
 
 
 # ================================================================ побудова
@@ -60,12 +87,11 @@ func _build() -> void:
 
     var v := VBoxContainer.new()
     v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    v.add_theme_constant_override("separation", 6)
+    v.add_theme_constant_override("separation", 5)
     scroll.add_child(v)
 
     var title := _label(v, "РОБОТ-КУР'ЄР", 22)
     title.add_theme_color_override("font_color", ACCENT)
-    _label(v, "Автономна доставка посилок містом", 12).modulate = Color(1, 1, 1, 0.6)
 
     # ---- стан робота
     _section(v, "Стан робота")
@@ -112,13 +138,22 @@ func _build() -> void:
                 selected_product = p)
         grid.add_child(b)
 
-    var load_btn := _button(v, "Завантажити в робота  ↓", _on_load)
+    var load_row := HBoxContainer.new()
+    v.add_child(load_row)
+    var load_btn := _button(load_row, "Завантажити в робота  ↓", _on_load)
     load_btn.custom_minimum_size.y = 34
+    load_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _urgent_cb = CheckBox.new()
+    _urgent_cb.text = "Терміново"
+    _urgent_cb.focus_mode = Control.FOCUS_NONE
+    _urgent_cb.tooltip_text = "Термінові замовлення робот везе першими"
+    _urgent_cb.add_theme_color_override("font_color", Color("#ff8fab"))
+    load_row.add_child(_urgent_cb)
 
     # ---- вантаж
     _section(v, "3. Вантаж робота")
     var cargo_scroll := ScrollContainer.new()
-    cargo_scroll.custom_minimum_size.y = 160
+    cargo_scroll.custom_minimum_size.y = 140
     cargo_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
     v.add_child(cargo_scroll)
     _cargo_list = VBoxContainer.new()
@@ -142,54 +177,30 @@ func _build() -> void:
     _start_btn.add_theme_stylebox_override("pressed", _box(Color("#1f7a70"), 6, 6))
     _start_btn.add_theme_stylebox_override("disabled", _box(Color("#3a3f4a"), 6, 6))
 
+    _recall_btn = _button(v, "Відкликати на базу", func() -> void: robot.recall())
+    _recall_btn.visible = false
+
     _msg_label = _label(v, "")
     _msg_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
     _msg_label.add_theme_color_override("font_color", Color("#ff6b6b"))
-
-    # ---- симуляція
-    _section(v, "Симуляція")
-    var speed_row := HBoxContainer.new()
-    v.add_child(speed_row)
-    _label(speed_row, "Швидкість:")
-    for s in [1, 2, 4, 8]:
-        var sb := _button(speed_row, "x%d" % s, func() -> void: _set_speed(s))
-        sb.toggle_mode = true
-        sb.button_pressed = s == 1
-        sb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-        _speed_buttons.append(sb)
-
-    var traffic_cb := CheckBox.new()
-    traffic_cb.text = "Машини та пішоходи"
-    traffic_cb.button_pressed = true
-    traffic_cb.focus_mode = Control.FOCUS_NONE
-    traffic_cb.toggled.connect(func(on: bool) -> void:
-        if on:
-            traffic.respawn()
-        else:
-            traffic.clear())
-    v.add_child(traffic_cb)
-
-    var rw_cb := CheckBox.new()
-    rw_cb.text = "Випадкові дорожні роботи"
-    rw_cb.button_pressed = true
-    rw_cb.focus_mode = Control.FOCUS_NONE
-    rw_cb.toggled.connect(func(on: bool) -> void: map.random_roadworks = on)
-    v.add_child(rw_cb)
-
-    _button(v, "Нове місто", func() -> void: main.new_city())
 
     _section(v, "Статистика")
     _stats_label = _label(v, "", 13)
 
     _section(v, "Керування")
-    var help := _label(v, "ЛКМ по будинку — обрати адресу\nПКМ по дорозі — поставити / прибрати перешкоду\nПробіл — старт рейсу,  R — 5 випадкових замовлень\nПід час рейсу робот керує собою сам.", 12)
+    var help := _label(v, "ЛКМ по будинку — обрати адресу\nShift + ЛКМ — одразу завантажити обраний товар\nПКМ по дорозі — поставити / прибрати перешкоду\nПробіл — старт,  R — 5 випадкових,  P — пауза,  1–4 — швидкість\nПід час рейсу робот керує собою сам.", 12)
     help.modulate = Color(1, 1, 1, 0.65)
 
     # ---- журнал під картою
+    var bottom_y := map.H * CityMap.CELL + 20
+    var bottom_h := 900 - bottom_y - 10
+    var map_w := map.W * CityMap.CELL
+    var sim_w := 400.0
     var log_panel := PanelContainer.new()
     log_panel.theme = theme
-    log_panel.position = Vector2(10, map.H * CityMap.CELL + 20)
-    log_panel.custom_minimum_size = Vector2(map.W * CityMap.CELL, 900 - (map.H * CityMap.CELL + 20) - 10)
+    log_panel.position = Vector2(10, bottom_y)
+    log_panel.custom_minimum_size = Vector2(map_w - sim_w - 10, bottom_h)
+    log_panel.size = log_panel.custom_minimum_size
     log_panel.add_theme_stylebox_override("panel", _box(Color("#1e222a"), 8))
     add_child(log_panel)
     _log = RichTextLabel.new()
@@ -199,6 +210,106 @@ func _build() -> void:
     _log.add_theme_font_size_override("bold_font_size", 13)
     log_panel.add_child(_log)
 
+    # ---- симуляція (праворуч від журналу)
+    var sim_panel := PanelContainer.new()
+    sim_panel.theme = theme
+    sim_panel.position = Vector2(10 + map_w - sim_w, bottom_y)
+    sim_panel.custom_minimum_size = Vector2(sim_w, bottom_h)
+    sim_panel.add_theme_stylebox_override("panel", _box(Color("#1e222a"), 8))
+    add_child(sim_panel)
+    var sv := VBoxContainer.new()
+    sv.add_theme_constant_override("separation", 3)
+    sim_panel.add_child(sv)
+    var speed_row := HBoxContainer.new()
+    sv.add_child(speed_row)
+    _label(speed_row, "Швидкість:")
+    for s in [0, 1, 2, 4, 8]:
+        var sb := _button(speed_row, "Пауза" if s == 0 else "x%d" % s, func() -> void:
+            if s == 0:
+                toggle_pause()
+            else:
+                _set_speed(s))
+        sb.toggle_mode = true
+        sb.button_pressed = s == 1
+        sb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        sb.set_meta("speed", s)
+        _speed_buttons.append(sb)
+
+    var cb_row := HBoxContainer.new()
+    sv.add_child(cb_row)
+    var traffic_cb := CheckBox.new()
+    traffic_cb.text = "Машини та пішоходи"
+    traffic_cb.button_pressed = true
+    traffic_cb.focus_mode = Control.FOCUS_NONE
+    traffic_cb.toggled.connect(func(on: bool) -> void:
+        if on:
+            traffic.respawn()
+        else:
+            traffic.clear())
+    cb_row.add_child(traffic_cb)
+
+    var rw_cb := CheckBox.new()
+    rw_cb.text = "Ремонти доріг"
+    rw_cb.button_pressed = true
+    rw_cb.focus_mode = Control.FOCUS_NONE
+    rw_cb.toggled.connect(func(on: bool) -> void: map.random_roadworks = on)
+    cb_row.add_child(rw_cb)
+
+    var city_row := HBoxContainer.new()
+    sv.add_child(city_row)
+    _button(city_row, "Нове місто", func() -> void: main.new_city()).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _button(city_row, "Довідка (H)", show_welcome).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+
+    _build_modal(theme)
+
+
+func _build_modal(theme: Theme) -> void:
+    _modal = ColorRect.new()
+    (_modal as ColorRect).color = Color(0, 0, 0, 0.55)
+    _modal.position = Vector2.ZERO
+    _modal.size = Vector2(1600, 900)
+    _modal.mouse_filter = Control.MOUSE_FILTER_STOP
+    _modal.theme = theme
+    _modal.visible = false
+    add_child(_modal)
+    var center := CenterContainer.new()
+    center.size = _modal.size
+    _modal.add_child(center)
+    var panel := PanelContainer.new()
+    var style := _box(Color("#1e222a"), 24, 12)
+    style.border_color = ACCENT
+    style.set_border_width_all(2)
+    panel.add_theme_stylebox_override("panel", style)
+    center.add_child(panel)
+    var v := VBoxContainer.new()
+    v.add_theme_constant_override("separation", 16)
+    panel.add_child(v)
+    _modal_text = RichTextLabel.new()
+    _modal_text.bbcode_enabled = true
+    _modal_text.fit_content = true
+    _modal_text.custom_minimum_size = Vector2(620, 0)
+    _modal_text.add_theme_font_size_override("normal_font_size", 16)
+    _modal_text.add_theme_font_size_override("bold_font_size", 16)
+    v.add_child(_modal_text)
+    _modal_btn = _button(v, "OK", _close_modal)
+    _modal_btn.custom_minimum_size = Vector2(200, 42)
+    _modal_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+    _modal_btn.add_theme_font_size_override("font_size", 16)
+    _modal_btn.add_theme_stylebox_override("normal", _box(Color("#2a9d8f"), 6, 6))
+    _modal_btn.add_theme_stylebox_override("hover", _box(Color("#34b3a4"), 6, 6))
+
+
+func _show_modal(bbcode: String, button_text := "OK") -> void:
+    _modal_text.text = bbcode
+    _modal_btn.text = button_text
+    _modal.visible = true
+    Engine.time_scale = 0.0   # поки вікно відкрите, симуляція стоїть
+
+
+func _close_modal() -> void:
+    _modal.visible = false
+    _apply_speed()
+
 
 # ================================================================ дії
 
@@ -207,12 +318,38 @@ func select_house(h: House) -> void:
     map.selected_house = h
 
 
+func _on_house_clicked(h: House, quick: bool) -> void:
+    select_house(h)
+    if quick:
+        _on_load()
+
+
 func _on_load() -> void:
-    var err := robot.add_order(selected_product, selected_house)
+    var urgent := _urgent_cb.button_pressed
+    var err := robot.add_order(selected_product, selected_house, urgent)
     if err != "":
         _show_msg(err)
     else:
-        GameLog.add("Завантажено: %s → %s" % [selected_product["name"], selected_house.address()])
+        GameLog.add("Завантажено%s: %s → %s" % [" [color=#ff8fab](терміново)[/color]" if urgent else "", selected_product["name"], selected_house.address()])
+
+
+func _on_trip_finished(s: Dictionary) -> void:
+    var saved := int(s["naive"]) - int(s["planned"])
+    var t := "[font_size=22][color=#4cc9f0][b]Рейс #%d завершено[/b][/color][/font_size]\n\n" % s["trip"]
+    if s["recalled"]:
+        t += "[color=#ffb347]Робота відкликано оператором.[/color]\n\n"
+    t += "Доставлено посилок:  [b][color=#7ee081]%d[/color][/b]\n" % s["delivered"]
+    if int(s["returned"]) > 0:
+        t += "Повернуто на склад:  [b][color=#ffb347]%d[/color][/b]\n" % s["returned"]
+    t += "Час рейсу:  [b]%d с[/b]\n" % int(s["time"])
+    t += "Пройдено:  [b]%d клітинок[/b]  (план %d)\n" % [s["cells"], s["planned"]]
+    if saved > 0:
+        t += "Оптимізація маршруту зекономила:  [b][color=#7ee081]%d кл. (%d%%)[/color][/b]\n" % [saved, roundi(100.0 * saved / maxf(1.0, s["naive"]))]
+    t += "Перепланувань у дорозі:  [b]%d[/b]\n" % s["replans"]
+    t += "Витрачено заряду:  [b]%.0f%%[/b]" % s["battery_used"]
+    if main.has_method("is_auto_mode") and main.is_auto_mode():
+        return
+    _show_modal(t, "Добре")
 
 
 func add_random(n: int) -> void:
@@ -233,15 +370,29 @@ func add_random(n: int) -> void:
 
 
 func try_start() -> void:
+    if not robot.is_home():
+        return
     var err := robot.start_trip()
     if err != "":
         _show_msg(err)
 
 
 func _set_speed(s: int) -> void:
-    Engine.time_scale = s
+    _speed = s
+    _paused = false
+    _apply_speed()
+
+
+func toggle_pause() -> void:
+    _paused = not _paused
+    _apply_speed()
+
+
+func _apply_speed() -> void:
+    Engine.time_scale = 0.0 if _paused else float(_speed)
     for b in _speed_buttons:
-        b.set_pressed_no_signal(b.text == "x%d" % s)
+        var s: int = b.get_meta("speed")
+        b.set_pressed_no_signal(s == 0 if _paused else s == _speed)
 
 
 func _show_msg(t: String) -> void:
@@ -251,9 +402,26 @@ func _show_msg(t: String) -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
     if event is InputEventKey and event.pressed and not event.echo:
+        if _modal.visible:
+            if event.keycode in [KEY_SPACE, KEY_ENTER, KEY_KP_ENTER, KEY_ESCAPE, KEY_H]:
+                _close_modal()
+                get_viewport().set_input_as_handled()
+            return
         match event.keycode:
             KEY_SPACE:
                 try_start()
+            KEY_P:
+                toggle_pause()
+            KEY_1:
+                _set_speed(1)
+            KEY_2:
+                _set_speed(2)
+            KEY_3:
+                _set_speed(4)
+            KEY_4:
+                _set_speed(8)
+            KEY_H, KEY_F1:
+                show_welcome()
             KEY_R:
                 add_random(5)
             KEY_ESCAPE:
@@ -262,19 +430,21 @@ func _unhandled_input(event: InputEvent) -> void:
 
 # ================================================================ оновлення
 
-func _process(delta: float) -> void:
-    _state_label.text = robot.status
+func _process(_delta: float) -> void:
+    var real_delta := _real_delta()
+    _state_label.text = robot.status + ("   [ПАУЗА]" if _paused else "")
     _battery_bar.value = robot.battery
     var fill := _battery_bar.get_theme_stylebox("fill") as StyleBoxFlat
     fill.bg_color = Color("#2a9d8f") if robot.battery > 50 else (Color("#e9a23b") if robot.battery > 20 else Color("#e63946"))
     _load_label.text = "Вантаж: %.1f / %.0f кг   ·   відсіки: %d / %d" % [robot.load_kg(), robot.capacity_kg, robot.pending().size(), robot.max_slots]
     _addr_label.text = selected_house.address() if selected_house else "Клікни на будинок на карті"
     _start_btn.disabled = not robot.is_home()
+    _recall_btn.visible = not robot.is_home() and not robot.going_home
 
     if robot.is_home() and not robot.preview.is_empty():
         var pv := robot.preview
-        var t := "План: %d адрес, ~%d клітинок (без оптимізації %d). Потрібно ~%.0f%% заряду." % [
-            pv["doors"].size(), pv["length"], pv["naive"], robot.energy_needed()]
+        var t := "План: %d адрес, ~%d клітинок (без оптимізації %d), ~%d с. Потрібно ~%.0f%% заряду." % [
+            pv["doors"].size(), pv["length"], pv["naive"], int(pv["eta"]), robot.energy_needed()]
         if int(pv["unreachable"]) > 0:
             t += " Відрізано перешкодами: %d." % pv["unreachable"]
         _plan_label.text = t
@@ -283,17 +453,29 @@ func _process(delta: float) -> void:
     else:
         _plan_label.text = ""
 
-    _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nПерепланувань маршруту: %d   Пройдено: %d кл." % [
-        robot.trips, robot.delivered_total, robot.failed_total, robot.replans, robot.cells_total]
+    var avg := robot.delivery_time_sum / robot.delivered_total if robot.delivered_total > 0 else 0.0
+    _stats_label.text = "Рейсів: %d   Доставлено: %d   Не вдалося: %d\nСередній час доставки: %.0f с   Пройдено: %d кл.\nПерепланувань маршруту: %d" % [
+        robot.trips, robot.delivered_total, robot.failed_total, avg, robot.cells_total, robot.replans]
 
     if _msg_time > 0.0:
-        _msg_time -= delta / maxf(Engine.time_scale, 0.001)
+        _msg_time -= real_delta
         if _msg_time <= 0.0:
             _msg_label.text = ""
 
     if _log_version != GameLog.version:
         _log_version = GameLog.version
         _log.text = "\n".join(GameLog.lines)
+
+
+var _last_ticks := 0
+
+
+## Реальний час між кадрами (не залежить від паузи та прискорення).
+func _real_delta() -> float:
+    var now := Time.get_ticks_msec()
+    var d := 0.0 if _last_ticks == 0 else (now - _last_ticks) / 1000.0
+    _last_ticks = now
+    return d
 
 
 func _refresh_cargo() -> void:
@@ -309,11 +491,11 @@ func _refresh_cargo() -> void:
         sw.texture = _swatch(o.product_color())
         sw.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
         row.add_child(sw)
-        var text := "%s → %s" % [o.product_name(), o.house.address()]
-        var col := Color.WHITE
+        var text := "%s%s → %s" % ["[!] " if o.urgent else "", o.product_name(), o.house.address()]
+        var col := Color("#ffc2d1") if o.urgent else Color.WHITE
         match o.status:
             Order.Status.DELIVERED:
-                text += "  ✓"
+                text += "  ✓ %d с" % int(o.delivered_at)
                 col = Color("#7ee081")
             Order.Status.FAILED:
                 text += "  (не вдалося)"
