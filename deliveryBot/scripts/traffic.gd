@@ -13,6 +13,7 @@ class Agent:
     var moving := false
     var pause := 0.0
     var speed := 1.0
+    var stuck := 0.0
     var color: Color
 
 const CAR_COLORS: Array[Color] = [Color("#e63946"), Color("#f1faee"), Color("#ffb703"), Color("#219ebc"), Color("#8338ec"), Color("#2a9d8f")]
@@ -20,8 +21,8 @@ const PED_COLORS: Array[Color] = [Color("#ff006e"), Color("#3a86ff"), Color("#fb
 
 var map: CityMap
 var agents: Array[Agent] = []
-var cars := 5
-var pedestrians := 6
+var cars := 14
+var pedestrians := 16
 var _next_id := 0
 
 
@@ -48,7 +49,9 @@ func clear() -> void:
 func _spawn(car: bool) -> void:
     for i in 60:
         var c := map.road_cells[randi() % map.road_cells.size()]
-        if map.near_base(c, 3) or map.occupied.has(c) or map.has_roadworks(c):
+        if map.near_base(c, 4) or map.occupied.has(c) or map.has_roadworks(c):
+            continue
+        if car and map.road_rank(c) < 2:
             continue
         _next_id += 1
         var a := Agent.new()
@@ -56,10 +59,29 @@ func _spawn(car: bool) -> void:
         a.car = car
         a.cell = c
         a.from = c
-        a.speed = (2.2 if car else 1.0) * randf_range(0.8, 1.2)
+        a.speed = (5.0 if car else 2.2) * randf_range(0.8, 1.2)
         a.color = CAR_COLORS[randi() % CAR_COLORS.size()] if car else PED_COLORS[randi() % PED_COLORS.size()]
         map.reserve(c, a.id)
         agents.append(a)
+        return
+
+
+func _relocate(a: Agent) -> void:
+    for i in 60:
+        var c := map.road_cells[randi() % map.road_cells.size()]
+        if map.near_base(c, 4) or map.occupied.has(c) or map.has_roadworks(c):
+            continue
+        if a.car and map.road_rank(c) < 2:
+            continue
+        map.release(a.cell, a.id)
+        map.release(a.from, a.id)
+        a.cell = c
+        a.from = c
+        a.t = 1.0
+        a.moving = false
+        a.stuck = 0.0
+        a.dir = Vector2i.ZERO
+        map.reserve(c, a.id)
         return
 
 
@@ -71,7 +93,7 @@ func _process(delta: float) -> void:
 
 func _step(a: Agent, delta: float) -> void:
     if a.moving:
-        a.t += delta * a.speed
+        a.t += delta * a.speed * Pathfinder.STRAIGHT / float(Pathfinder.step_cost(a.dir))
         if a.t >= 1.0:
             a.t = 1.0
             a.moving = false
@@ -87,7 +109,9 @@ func _step(a: Agent, delta: float) -> void:
         var n := a.cell + d
         if not map.is_drivable(n) or map.occupied.has(n) or map.near_base(n, 1):
             continue
-        if d == -a.dir:
+        if a.car and map.road_rank(n) < 2:
+            continue   # машини не їздять дворами
+        if a.dir != Vector2i.ZERO and d.x * a.dir.x + d.y * a.dir.y < 0:
             back.append(d)
         else:
             forward.append(d)
@@ -96,11 +120,23 @@ func _step(a: Agent, delta: float) -> void:
     if forward.has(a.dir) and randf() < 0.75:
         choice = a.dir
     elif not forward.is_empty():
-        choice = forward[randi() % forward.size()]
+        # переважно їдемо «прямо»: напрямки, ближчі до поточного, вибираються частіше
+        var best := forward[randi() % forward.size()]
+        if a.dir != Vector2i.ZERO and randf() < 0.7:
+            var best_dot := -9
+            for d in forward:
+                var dot := d.x * a.dir.x + d.y * a.dir.y
+                if dot > best_dot:
+                    best_dot = dot
+                    best = d
+        choice = best
     elif not back.is_empty():
-        choice = back[0]
+        choice = back[randi() % back.size()]
     else:
         a.pause = 0.3
+        a.stuck += 0.3
+        if a.stuck > 2.5:
+            _relocate(a)   # застряг у тупику (напр., перед роботом) — йде в інше місце
         return
 
     # пішоходи іноді зупиняються (переходять дорогу, роздивляються)
@@ -109,7 +145,12 @@ func _step(a: Agent, delta: float) -> void:
         return
 
     var nxt := a.cell + choice
+    if map.is_red_for(nxt, choice):
+        a.dir = choice
+        a.pause = 0.25   # стоїть на червоне
+        return
     map.reserve(nxt, a.id)
+    a.stuck = 0.0
     a.from = a.cell
     a.cell = nxt
     a.dir = choice
@@ -123,12 +164,12 @@ func _draw() -> void:
         if a.car:
             var ang := Vector2(a.dir).angle() if a.dir != Vector2i.ZERO else 0.0
             draw_set_transform(p, ang)
-            draw_rect(Rect2(-13, -8, 26, 16), Color(0, 0, 0, 0.3))
-            draw_rect(Rect2(-12, -7, 24, 14), a.color)
-            draw_rect(Rect2(2, -5, 6, 10), Color(0.6, 0.8, 0.95))
-            draw_rect(Rect2(-10, -5, 4, 10), Color(0.6, 0.8, 0.95, 0.6))
+            draw_rect(Rect2(-8, -5, 16, 10), Color(0, 0, 0, 0.35))
+            draw_rect(Rect2(-7.5, -4.5, 15, 9), a.color)
+            draw_rect(Rect2(1.5, -3.5, 3.5, 7), Color(0.6, 0.8, 0.95))
+            draw_rect(Rect2(-6.5, -3.5, 2.5, 7), Color(0.6, 0.8, 0.95, 0.6))
             draw_set_transform(Vector2.ZERO)
         else:
-            draw_circle(p + Vector2(1, 2), 7, Color(0, 0, 0, 0.3))
-            draw_circle(p, 7, a.color)
-            draw_circle(p, 3.5, Color("#ffd6a5"))
+            draw_circle(p + Vector2(0.5, 1), 4, Color(0, 0, 0, 0.3))
+            draw_circle(p, 4, a.color)
+            draw_circle(p, 2, Color("#ffd6a5"))
