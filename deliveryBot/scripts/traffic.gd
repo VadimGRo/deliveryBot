@@ -28,7 +28,20 @@ var _next_id := 0
 
 func setup(m: CityMap) -> void:
     map = m
+    map.yield_cell = yield_cell
     respawn()
+
+
+## Робот довго стоїть перед агентом без об'їзду: агент «поступається» — переходить деінде.
+## Повертає true, якщо клітинку звільнено.
+func yield_cell(c: Vector2i) -> bool:
+    for a in agents:
+        if a.cell == c or a.from == c:
+            if a.moving:
+                return false   # уже їде — звільнить сам
+            _relocate(a)
+            return not map.occupied.has(c)
+    return false
 
 
 func respawn() -> void:
@@ -85,10 +98,14 @@ func _relocate(a: Agent) -> void:
         return
 
 
-func _process(delta: float) -> void:
+func _process(_delta: float) -> void:
+    queue_redraw()
+
+
+## Один крок симуляції (фіксований dt).
+func sim_tick(delta: float) -> void:
     for a in agents:
         _step(a, delta)
-    queue_redraw()
 
 
 func _step(a: Agent, delta: float) -> void:

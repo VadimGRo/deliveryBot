@@ -10,6 +10,7 @@ var house: House
 var status: Status = Status.PENDING
 var urgent := false
 var delivered_at := -1.0   # секунд від початку рейсу
+var note := ""             # чому не доставлено (поза запасом ходу, адреса відрізана)
 
 
 func weight() -> float:

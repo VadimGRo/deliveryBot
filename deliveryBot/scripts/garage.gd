@@ -2,8 +2,9 @@ class_name Garage
 extends RefCounted
 ## Гроші, моделі роботів і покращення. Прогрес зберігається у user://garage.cfg.
 
-const SAVE_PATH := "user://garage.cfg"
+const DEFAULT_SAVE_PATH := "user://garage.cfg"
 const START_MONEY := 300
+const MAX_MONEY := 1000000000
 
 ## Моделі: базові характеристики. Покращення додаються зверху.
 const MODELS := {
@@ -39,6 +40,10 @@ static var model := "mini"
 static var owned: Array = ["mini"]
 static var levels := {}
 static var persist := true    # в автотесті нічого не зберігаємо
+static var save_path := DEFAULT_SAVE_PATH
+static var last_error := ""   # текст останньої помилки збереження / читання (для інтерфейсу)
+static var error_version := 0
+static var load_warnings: Array[String] = []
 
 
 static func level(id: String) -> int:
@@ -56,7 +61,12 @@ static func upgrade_price(id: String) -> int:
 
 ## Підсумкові характеристики поточного робота.
 static func stats() -> Dictionary:
-    var m: Dictionary = MODELS[model]
+    return stats_for(model)
+
+
+## Характеристики моделі id з урахуванням куплених покращень (для перевірки перед покупкою).
+static func stats_for(id: String) -> Dictionary:
+    var m: Dictionary = MODELS[id]
     return {
         "name": m["name"],
         "capacity": float(m["capacity"]) + 5.0 * level("frame"),
@@ -84,11 +94,19 @@ static func buy_upgrade(id: String) -> String:
         return "Не вистачає %d грн" % (price - money)
     money -= price
     levels[id] = level(id) + 1
-    save()
+    save()   # помилку запису інтерфейс покаже через Garage.last_error
     return ""
 
 
-static func buy_or_select_model(id: String) -> String:
+## Купити або обрати модель. compat(stats) -> String перевіряє, чи влізе поточний вантаж;
+## перевірка йде ДО списання грошей, тож несумісна модель не купується й не обирається.
+static func buy_or_select_model(id: String, compat := Callable()) -> String:
+    if not MODELS.has(id):
+        return "Невідома модель"
+    if compat.is_valid():
+        var why: String = compat.call(stats_for(id))
+        if why != "":
+            return why
     if not owned.has(id):
         var price: int = MODELS[id]["price"]
         if money < price:
@@ -96,39 +114,103 @@ static func buy_or_select_model(id: String) -> String:
         money -= price
         owned.append(id)
     model = id
-    save()
+    save()   # помилку запису інтерфейс покаже через Garage.last_error
     return ""
 
 
-static func save() -> void:
+## Зберегти прогрес. Повертає текст помилки або "".
+static func save() -> String:
     if not persist:
-        return
+        return ""
     var cfg := ConfigFile.new()
     cfg.set_value("garage", "money", money)
     cfg.set_value("garage", "earned_total", earned_total)
     cfg.set_value("garage", "model", model)
     cfg.set_value("garage", "owned", owned)
     cfg.set_value("garage", "levels", levels)
-    cfg.save(SAVE_PATH)
+    var err := cfg.save(save_path)
+    if err != OK:
+        _set_error("Не вдалося зберегти прогрес гаража (%s): %s. Гра продовжиться, але покупки можуть не зберегтися." % [
+            ProjectSettings.globalize_path(save_path), error_string(err)])
+        return last_error
+    return ""
 
 
+static func _set_error(msg: String) -> void:
+    last_error = msg
+    error_version += 1
+    push_warning(msg)
+
+
+## Прочитати прогрес. Кожне поле перевіряється окремо: пошкоджене поле
+## замінюється безпечним значенням, решта прогресу зберігається.
 static func load_progress() -> void:
-    var cfg := ConfigFile.new()
-    if not persist or cfg.load(SAVE_PATH) != OK:
+    load_warnings.clear()
+    if not persist or not FileAccess.file_exists(save_path):
         return
-    money = int(cfg.get_value("garage", "money", START_MONEY))
-    earned_total = int(cfg.get_value("garage", "earned_total", 0))
-    owned = cfg.get_value("garage", "owned", ["mini"])
-    model = str(cfg.get_value("garage", "model", "mini"))
-    if not MODELS.has(model) or not owned.has(model):
-        model = "mini"
-    levels = cfg.get_value("garage", "levels", {})
+    var cfg := ConfigFile.new()
+    var err := cfg.load(save_path)
+    if err != OK:
+        _set_error("Файл прогресу пошкоджений (%s) — починаємо з початковими значеннями." % error_string(err))
+        reset_values()
+        return
+    money = _int_field(cfg, "money", START_MONEY, 0, MAX_MONEY)
+    earned_total = _int_field(cfg, "earned_total", 0, 0, MAX_MONEY)
+
+    var own: Array = ["mini"]
+    var raw_owned: Variant = cfg.get_value("garage", "owned", ["mini"])
+    if raw_owned is Array:
+        for id in raw_owned:
+            if id is String and MODELS.has(id) and not own.has(id):
+                own.append(id)
+            elif not (id is String and id == "mini"):
+                load_warnings.append("owned: невідома модель %s" % str(id))
+    else:
+        load_warnings.append("owned: очікувався список")
+    owned = own
+
+    var raw_model: Variant = cfg.get_value("garage", "model", "mini")
+    model = "mini"
+    if raw_model is String and owned.has(raw_model):
+        model = raw_model
+    else:
+        load_warnings.append("model: %s недоступна" % str(raw_model))
+
+    levels = {}
+    var raw_levels: Variant = cfg.get_value("garage", "levels", {})
+    if raw_levels is Dictionary:
+        for id in raw_levels:
+            if not (id is String and UPGRADES.has(id)):
+                load_warnings.append("levels: невідоме покращення %s" % str(id))
+                continue
+            var v: Variant = raw_levels[id]
+            if (v is int or v is float) and int(v) >= 0 and int(v) <= max_level(id):
+                if int(v) > 0:
+                    levels[id] = int(v)
+            else:
+                load_warnings.append("levels.%s: недопустимий рівень %s" % [id, str(v)])
+    else:
+        load_warnings.append("levels: очікувався словник")
+    if not load_warnings.is_empty():
+        _set_error("У файлі прогресу виправлено пошкоджені поля: " + "; ".join(load_warnings))
 
 
-static func reset() -> void:
+static func _int_field(cfg: ConfigFile, key: String, def: int, lo: int, hi: int) -> int:
+    var v: Variant = cfg.get_value("garage", key, def)
+    if (v is int or v is float) and is_finite(float(v)) and int(v) >= lo and int(v) <= hi:
+        return int(v)
+    load_warnings.append("%s: недопустиме значення %s" % [key, str(v)])
+    return def
+
+
+static func reset_values() -> void:
     money = START_MONEY
     earned_total = 0
     model = "mini"
     owned = ["mini"]
     levels = {}
+
+
+static func reset() -> void:
+    reset_values()
     save()

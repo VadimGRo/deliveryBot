@@ -41,6 +41,25 @@ var _product_info: Label
 var _garage: Control
 var _garage_box: VBoxContainer
 var _garage_msg: Label
+var _modal_cancel: Button
+var _modal_ok_cb := Callable()
+var _restart_btn: Button
+var _alert: PanelContainer
+var _alert_label: Label
+var _alert_show: Button
+var _alert_clear: Button
+var _alert_evac: Button
+var _pick_menu: PopupMenu
+var _pick_list: Array = []
+var _pick_mode := 0
+var _garage_err_version := 0
+
+## Деморейс для журі: три адреси на різних вулицях (одна термінова), легкі товари для будь-якої моделі.
+const DEMO_ORDERS := [
+    ["вул. Магістратська, 32", "Піца", true],
+    ["вул. Миколи Оводова, 30", "Ліки", false],
+    ["вул. Шолом-Алейхема, 9", "Квіти", false],
+]
 
 const PANEL_X := 1145.0
 const ACCENT := Color("#4cc9f0")
@@ -53,6 +72,7 @@ func setup(m: Node) -> void:
     traffic = m.traffic
     _build()
     map.house_clicked.connect(_on_house_clicked)
+    map.house_ambiguous.connect(_on_house_ambiguous)
     robot.cargo_changed.connect(_refresh_cargo)
     robot.trip_finished.connect(_on_trip_finished)
     _refresh_cargo()
@@ -73,6 +93,9 @@ func show_welcome() -> void:
        [color=#ffe066]Ctrl + ЛКМ[/color] — обрати [b]кілька адрес[/b] і завантажити на всі одразу
        [color=#ffe066]Shift + ЛКМ[/color] — одразу завантажити товар на будинок
   3. [color=#ffe066]Пробіл[/color] — відправити в рейс
+       Позначка «Терміново»: такі [b]адреси[/b] робот відвідує першими; на одній зупинці
+       віддає всі посилки цієї адреси. Відрізану термінову адресу відкладає
+       і повертається до неї, щойно дорога відкриється (пише про це в журналі).
   4. За доставки платять. [color=#ffe066]G[/color] — гараж: купуйте нових роботів
        і покращення (рама, відсіки, акумулятор, мотор, термобокс, сейф)
 
@@ -96,6 +119,7 @@ func _build() -> void:
     panel.position = Vector2(PANEL_X, 10)
     panel.custom_minimum_size = Vector2(1600 - PANEL_X - 10, 880)
     panel.add_theme_stylebox_override("panel", _box(Color("#1e222a"), 12))
+    panel.clip_contents = true
     add_child(panel)
 
     var scroll := ScrollContainer.new()
@@ -104,7 +128,7 @@ func _build() -> void:
 
     var v := VBoxContainer.new()
     v.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    v.add_theme_constant_override("separation", 5)
+    v.add_theme_constant_override("separation", 4)
     scroll.add_child(v)
 
     var title := _label(v, "РОБОТ-КУР'ЄР", 22)
@@ -132,6 +156,34 @@ func _build() -> void:
     _money_label.add_theme_color_override("font_color", Color("#ffe066"))
     var gb := _button(gar_row, "Гараж (G)", open_garage)
     gb.tooltip_text = "Купити кращого робота або покращити поточного"
+
+    # тривога: робот не може повернутися / розрядився — пояснення і дії оператора
+    _alert = PanelContainer.new()
+    var ast := _box(Color("#4a1f24"), 8, 6)
+    ast.border_color = Color("#ff6b6b")
+    ast.set_border_width_all(1)
+    _alert.add_theme_stylebox_override("panel", ast)
+    _alert.visible = false
+    v.add_child(_alert)
+    var av := VBoxContainer.new()
+    _alert.add_child(av)
+    _alert_label = _label(av, "", 13)
+    _alert_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+    var arow := HBoxContainer.new()
+    av.add_child(arow)
+    _alert_show = _button(arow, "Показати", func() -> void:
+        if not robot.blockers.is_empty():
+            main.focus_cell(robot.blockers[0]))
+    _alert_clear = _button(arow, "Прибрати", func() -> void:
+        for b in robot.blockers.duplicate():
+            map.remove_roadworks(b))
+    _alert_evac = _button(arow, "Евакуювати", func() -> void: robot.evacuate())
+    _alert_show.tooltip_text = "Показати перешкоду на карті крупним планом"
+    _alert_clear.tooltip_text = "Прибрати перешкоду, що відрізала дорогу на базу"
+    _alert_evac.tooltip_text = "Забрати робота на базу вручну; недоставлені посилки повернуться на склад"
+    for b in [_alert_show, _alert_clear, _alert_evac]:
+        b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        b.clip_text = true
 
     # ---- адреса
     _section(v, "1. Адреси доставки (можна кілька)")
@@ -195,7 +247,7 @@ func _build() -> void:
     # ---- вантаж
     _section(v, "3. Вантаж робота")
     var cargo_scroll := ScrollContainer.new()
-    cargo_scroll.custom_minimum_size.y = 120
+    cargo_scroll.custom_minimum_size.y = 76
     cargo_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
     v.add_child(cargo_scroll)
     _cargo_list = VBoxContainer.new()
@@ -206,10 +258,14 @@ func _build() -> void:
     v.add_child(row)
     _button(row, "+5 випадкових (R)", func() -> void: add_random(5)).size_flags_horizontal = Control.SIZE_EXPAND_FILL
     _button(row, "Очистити", func() -> void: robot.clear_cargo()).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    var demo_btn := _button(v, "Підготувати деморейс (3 замовлення для показу)", func() -> void:
+        var err := prepare_demo()
+        if err != "":
+            _show_msg(err))
+    demo_btn.tooltip_text = "Очистить вантаж і завантажить 3 замовлення на різні вулиці (одне термінове)"
 
     _plan_label = _label(v, "", 12)
     _plan_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-    _plan_label.modulate = Color(0.75, 0.9, 1.0)
 
     _start_btn = _button(v, "ВІДПРАВИТИ В РЕЙС  (Пробіл)", try_start)
     _start_btn.custom_minimum_size.y = 46
@@ -306,12 +362,21 @@ func _build() -> void:
 
     var city_row := HBoxContainer.new()
     sv.add_child(city_row)
-    _button(city_row, "Перезапуск", func() -> void: main.new_city()).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _restart_btn = _button(city_row, "Перезапуск", request_restart)
+    _restart_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _restart_btn.tooltip_text = "Почати сесію заново (гроші й гараж збережуться). Під час рейсу недоступно."
     _button(city_row, "Довідка (H)", show_welcome).size_flags_horizontal = Control.SIZE_EXPAND_FILL
 
     _build_modal(theme)
     _build_garage(theme)
     _update_product_info()
+
+    _pick_menu = PopupMenu.new()
+    _pick_menu.theme = theme
+    add_child(_pick_menu)
+    _pick_menu.id_pressed.connect(func(id: int) -> void:
+        if id >= 0 and id < _pick_list.size():
+            _on_house_clicked(_pick_list[id], _pick_mode))
 
 
 func _build_modal(theme: Theme) -> void:
@@ -342,12 +407,19 @@ func _build_modal(theme: Theme) -> void:
     _modal_text.add_theme_font_size_override("normal_font_size", 16)
     _modal_text.add_theme_font_size_override("bold_font_size", 16)
     v.add_child(_modal_text)
-    _modal_btn = _button(v, "OK", _close_modal)
+    var brow := HBoxContainer.new()
+    brow.alignment = BoxContainer.ALIGNMENT_CENTER
+    brow.add_theme_constant_override("separation", 16)
+    v.add_child(brow)
+    _modal_btn = _button(brow, "OK", _on_modal_ok)
     _modal_btn.custom_minimum_size = Vector2(200, 42)
-    _modal_btn.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
     _modal_btn.add_theme_font_size_override("font_size", 16)
     _modal_btn.add_theme_stylebox_override("normal", _box(Color("#2a9d8f"), 6, 6))
     _modal_btn.add_theme_stylebox_override("hover", _box(Color("#34b3a4"), 6, 6))
+    _modal_cancel = _button(brow, "Скасувати", _close_modal)
+    _modal_cancel.custom_minimum_size = Vector2(200, 42)
+    _modal_cancel.add_theme_font_size_override("font_size", 16)
+    _modal_cancel.visible = false
 
 
 func _build_garage(theme: Theme) -> void:
@@ -390,7 +462,7 @@ func open_garage() -> void:
     _garage_msg.text = ""
     _refresh_garage()
     _garage.visible = true
-    Engine.time_scale = 0.0
+    _apply_speed()
 
 
 func close_garage() -> void:
@@ -477,10 +549,8 @@ func _refresh_garage() -> void:
 
 
 func _garage_model(id: String) -> void:
-    if id != Garage.model and not robot.pending().is_empty():
-        _garage_msg.text = "Щоб змінити модель, спершу розвантаж робота (кнопка «Очистити»)"
-        return
-    _garage_result(Garage.buy_or_select_model(id))
+    # сумісність із вантажем перевіряється ДО списання грошей; несумісна модель не обирається
+    _garage_result(Garage.buy_or_select_model(id, robot.check_cargo_for))
 
 
 func _garage_result(err: String) -> void:
@@ -513,16 +583,84 @@ func _update_product_info() -> void:
         _product_info.text = Catalog.describe(selected_product)
 
 
-func _show_modal(bbcode: String, button_text := "OK") -> void:
+func _show_modal(bbcode: String, button_text := "OK", on_ok := Callable(), cancel_text := "") -> void:
     _modal_text.text = bbcode
     _modal_btn.text = button_text
+    _modal_ok_cb = on_ok
+    _modal_cancel.visible = cancel_text != ""
+    _modal_cancel.text = cancel_text
     _modal.visible = true
-    Engine.time_scale = 0.0   # поки вікно відкрите, симуляція стоїть
+    _apply_speed()   # поки вікно відкрите, симуляція стоїть
+
+
+func _on_modal_ok() -> void:
+    var cb := _modal_ok_cb
+    _close_modal()
+    if cb.is_valid():
+        cb.call()
 
 
 func _close_modal() -> void:
     _modal.visible = false
+    _modal_ok_cb = Callable()
     _apply_speed()
+
+
+## Помилка (наприклад, не вдалося записати прогрес) — помітне повідомлення в панелі й журналі.
+func show_error(msg: String) -> void:
+    GameLog.add("[color=#ff6b6b]%s[/color]" % msg)
+    _show_msg(msg)
+    _msg_time = 10.0
+
+
+## «Перезапуск»: під час рейсу недоступний; з підготовленими замовленнями — лише після підтвердження.
+func request_restart() -> void:
+    if not robot.is_home():
+        _show_msg("Під час рейсу перезапуск вимкнено — відклич робота на базу")
+        return
+    if robot.cargo.is_empty():
+        main.new_city()
+        return
+    _show_modal("[font_size=20][b]Почати сесію заново?[/b][/font_size]\n\nПідготовлено замовлень: [b]%d[/b]. Вони й статистика сесії зникнуть.\nГроші та гараж збережуться." % robot.cargo.size(),
+        "Перезапустити", func() -> void: main.new_city(), "Скасувати")
+
+
+## Підготувати деморейс: три замовлення (одне термінове) на різних вулицях.
+func prepare_demo() -> String:
+    if not robot.is_home():
+        return "Робот зараз у рейсі — дочекайся повернення"
+    robot.clear_cargo()
+    select_house(null)
+    var loaded := 0
+    var last := ""
+    for d in DEMO_ORDERS:
+        var h := _house_by_address(d[0])
+        var p := _product_by_name(d[1])
+        if h == null or p.is_empty():
+            last = "У даних немає адреси %s" % d[0]
+            continue
+        last = robot.add_order(p, h, d[2])
+        if last == "":
+            loaded += 1
+            toggle_house(h)
+    if loaded < DEMO_ORDERS.size():
+        return "Деморейс підготовлено частково (%d з %d): %s" % [loaded, DEMO_ORDERS.size(), last]
+    GameLog.add("[color=#4cc9f0]Деморейс готовий:[/color] 3 замовлення, одне термінове. Пробіл — старт; під час рейсу ПКМ по дорозі на маршруті, щоб побачити об'їзд.")
+    return ""
+
+
+func _house_by_address(addr: String) -> House:
+    for h in map.houses:
+        if h.address() == addr:
+            return h
+    return null
+
+
+func _product_by_name(n: String) -> Dictionary:
+    for p in Catalog.products:
+        if p["name"] == n:
+            return p
+    return {}
 
 
 # ================================================================ дії
@@ -542,6 +680,21 @@ func toggle_house(h: House) -> void:
     else:
         selected_houses.append(h)
     map.selected_houses = selected_houses
+
+
+## Під курсором кілька адрес — показуємо список.
+func _on_house_ambiguous(list: Array, mode: int) -> void:
+    _pick_list = list
+    _pick_mode = mode
+    _pick_menu.clear()
+    _pick_menu.add_separator("Кілька адрес тут — обери:")
+    for i in list.size():
+        var h: House = list[i]
+        _pick_menu.add_item("%s  (%s)" % [h.address(), h.title if h.title != "" else h.kind_label()], i)
+    var mp := get_viewport().get_mouse_position()
+    _pick_menu.position = Vector2i(get_viewport().get_screen_transform() * mp) + get_window().position
+    _pick_menu.reset_size()
+    _pick_menu.popup()
 
 
 func _on_house_clicked(h: House, mode: int) -> void:
@@ -584,7 +737,9 @@ func _on_load() -> void:
 func _on_trip_finished(s: Dictionary) -> void:
     var saved := int(s["naive"]) - int(s["planned"])
     var t := "[font_size=22][color=#4cc9f0][b]Рейс #%d завершено[/b][/color][/font_size]\n\n" % s["trip"]
-    if s["recalled"]:
+    if s.get("evacuated", false):
+        t += "[color=#ffb347]Робота евакуйовано оператором.[/color]\n\n"
+    elif s["recalled"]:
         t += "[color=#ffb347]Робота відкликано оператором.[/color]\n\n"
     t += "Доставлено посилок:  [b][color=#7ee081]%d[/color][/b]\n" % s["delivered"]
     if int(s["returned"]) > 0:
@@ -653,7 +808,10 @@ func toggle_pause() -> void:
 
 
 func _apply_speed() -> void:
-    Engine.time_scale = 0.0 if _paused else float(_speed)
+    # Engine.time_scale не чіпаємо: швидкість і пауза — це годинник симуляції в main.gd
+    main.sim_speed = _speed
+    main.sim_paused = _paused
+    main.modal_open = _modal.visible or (_garage != null and _garage.visible)
     for b in _speed_buttons:
         var s: int = b.get_meta("speed")
         b.set_pressed_no_signal(s == 0 if _paused else s == _speed)
@@ -672,7 +830,10 @@ func _unhandled_input(event: InputEvent) -> void:
                 get_viewport().set_input_as_handled()
             return
         if _modal.visible:
-            if event.keycode in [KEY_SPACE, KEY_ENTER, KEY_KP_ENTER, KEY_ESCAPE, KEY_H]:
+            if event.keycode in [KEY_ENTER, KEY_KP_ENTER] or (event.keycode in [KEY_SPACE, KEY_H] and not _modal_cancel.visible):
+                _on_modal_ok()
+                get_viewport().set_input_as_handled()
+            elif event.keycode == KEY_ESCAPE:
                 _close_modal()
                 get_viewport().set_input_as_handled()
             return
@@ -704,6 +865,8 @@ func _unhandled_input(event: InputEvent) -> void:
 func _process(_delta: float) -> void:
     var real_delta := _real_delta()
     _state_label.text = robot.status + ("   [ПАУЗА]" if _paused else "")
+    if robot.is_home() and not _cargo_state_ok():
+        _refresh_cargo()
     _battery_bar.value = robot.battery
     var fill := _battery_bar.get_theme_stylebox("fill") as StyleBoxFlat
     fill.bg_color = Color("#2a9d8f") if robot.battery > 50 else (Color("#e9a23b") if robot.battery > 20 else Color("#e63946"))
@@ -726,18 +889,34 @@ func _process(_delta: float) -> void:
                 names.append(selected_houses[i].address())
             _addr_label.text = "Обрано адрес: %d\n%s%s" % [selected_houses.size(), "; ".join(names), "…" if selected_houses.size() > 3 else ""]
     _load_btn.text = "Завантажити на %d адрес  ↓" % selected_houses.size() if selected_houses.size() > 1 else "Завантажити в робота  ↓"
-    _start_btn.disabled = not robot.is_home()
+    var block := robot.can_start() if robot.is_home() and not robot.cargo.is_empty() else ""
+    _start_btn.disabled = not robot.is_home() or block != ""
+    _start_btn.tooltip_text = block
     _recall_btn.visible = robot.can_recall()
+    _restart_btn.disabled = not robot.is_home()
+    _update_alert()
+    if Garage.error_version != _garage_err_version:
+        _garage_err_version = Garage.error_version
+        show_error(Garage.last_error)
 
-    if robot.is_home() and not robot.preview.is_empty():
+    _plan_label.add_theme_color_override("font_color", Color(0.75, 0.9, 1.0))
+    if block != "":
+        _plan_label.text = "Старт неможливий: " + block
+        _plan_label.add_theme_color_override("font_color", Color("#ff8f8f"))
+    elif robot.is_home() and not robot.preview.is_empty():
         var pv := robot.preview
         var mpc := map.meters_per_cell / 1000.0
+        var ok_count: int = pv["doors"].size() - int(pv["unreachable"])
         var t := "План: %d адрес, ~%.1f км (без оптимізації %.1f км), ~%d с. Потрібно ~%.0f%% заряду." % [
-            pv["doors"].size(), int(pv["length"]) * mpc, int(pv["naive"]) * mpc, int(pv["eta"]), robot.energy_needed()]
-        if not robot.enough_for_whole_trip():
+            ok_count, int(pv["length"]) * mpc, int(pv["naive"]) * mpc, int(pv["eta"]), robot.energy_needed()]
+        if robot.battery < float(pv["first_need"]):
+            t += " Зараз заряду мало (%.0f%%): перед виїздом робот дозарядиться до ~%.0f%%." % [robot.battery, pv["first_need"]]
+        elif not robot.enough_for_whole_trip():
             t += " Робот підзарядиться посеред рейсу."
         if int(pv["unreachable"]) > 0:
-            t += " Відрізано перешкодами: %d." % pv["unreachable"]
+            t += " Відрізано перешкодами: %d (спробує після інших)." % pv["unreachable"]
+        if not (pv["out_of_range"] as Dictionary).is_empty():
+            t += " Поза запасом ходу: %d (залишаться на складі)." % (pv["out_of_range"] as Dictionary).size()
         _plan_label.text = t
     elif not robot.is_home():
         _plan_label.text = "Рейс триває. Залишилось адрес: %d" % (robot.stops.size() + (0 if robot.going_home else 1))
@@ -770,7 +949,35 @@ func _real_delta() -> float:
     return d
 
 
+var _cargo_sig := ""
+
+
+## Підпис стану списку вантажу: якщо план змінився (ремонти), список треба перемалювати.
+func _cargo_state_ok() -> bool:
+    return _cargo_sig == _cargo_signature()
+
+
+func _cargo_signature() -> String:
+    return str(robot.cargo.size()) + str(robot.preview.get("door_state", {})) + str(robot.preview.get("out_of_range", {}))
+
+
+func _update_alert() -> void:
+    _alert.visible = robot.is_stranded()
+    if not _alert.visible:
+        return
+    if robot.state == Robot.State.NO_ROUTE_HOME:
+        _alert_label.text = "%s\nРобот сам продовжить повернення, щойно дорогу відкриють." % robot.status
+        _alert_show.visible = not robot.blockers.is_empty()
+        _alert_clear.visible = not robot.blockers.is_empty()
+    else:
+        _alert_label.text = robot.status
+        _alert_show.visible = false
+        _alert_clear.visible = false
+    _alert_evac.visible = true
+
+
 func _refresh_cargo() -> void:
+    _cargo_sig = _cargo_signature()
     for c in _cargo_list.get_children():
         c.queue_free()
     if robot.cargo.is_empty():
@@ -790,15 +997,28 @@ func _refresh_cargo() -> void:
                 text += "  ✓ %d с" % int(o.delivered_at)
                 col = Color("#7ee081")
             Order.Status.FAILED:
-                text += "  (не вдалося)"
+                text += "  (%s)" % (o.note if o.note != "" else "не вдалося")
                 col = Color("#ff6b6b")
+            _:
+                if robot.is_home() and not robot.preview.is_empty():
+                    match str((robot.preview["door_state"] as Dictionary).get(o.house.door, "ok")):
+                        "cut":
+                            text += "  (відрізано)"
+                            col = Color("#ffb347")
+                        "range":
+                            text += "  (поза запасом ходу ~%.0f%%)" % float(robot.preview["out_of_range"][o.house.door])
+                            col = Color("#ff6b6b")
         var l := _label(row, text, 13)
         l.add_theme_color_override("font_color", col)
         l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
         l.clip_text = true
         if robot.is_home():
             var del := _button(row, "x", func() -> void: robot.remove_order(o))
-            del.custom_minimum_size = Vector2(26, 0)
+            del.custom_minimum_size = Vector2(22, 18)
+            del.add_theme_font_size_override("font_size", 11)
+            del.add_theme_stylebox_override("normal", _box(Color("#2b303a"), 0, 4))
+            del.add_theme_stylebox_override("hover", _box(Color("#3a3f4a"), 0, 4))
+            del.tooltip_text = "Прибрати замовлення"
 
 
 # ================================================================ допоміжне

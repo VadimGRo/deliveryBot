@@ -5,6 +5,8 @@ extends Node2D
 ## лінії вулиць, контури будинків, парки й річка. Дані готує tools/build_city.py.
 
 signal house_clicked(house: House, mode: int)   # mode: 0 — обрати, 1 — додати/прибрати з вибору, 2 — одразу завантажити
+signal house_ambiguous(candidates: Array, mode: int)   # під курсором кілька адрес — гравець обирає зі списку
+signal roadworks_changed
 
 const CELL := 16
 const MAP_FILE := "res://data/vinnytsia.json"
@@ -23,7 +25,8 @@ var city_name := ""
 var attribution := ""
 var base_cell := Vector2i.ZERO
 var houses: Array[House] = []
-var house_by_cell := {}         # Vector2i -> House
+var house_cells := {}           # Vector2i -> Array[House]: усі будинки, що займають клітинку
+var _pick_index := {}           # Vector2i -> Array[House]: будинки, чий контур (габарит) заходить у клітинку
 var road_cells: Array[Vector2i] = []
 var _road := {}                 # Vector2i -> [ранг, індекс вулиці, індекс найближчої вулиці]
 var _streets: Array[String] = []
@@ -36,6 +39,8 @@ var _water: Array[PackedVector2Array] = []
 
 ## Дорожні роботи: клітинка -> секунд до завершення (-1 = поставив гравець, безстроково).
 var roadworks := {}
+var roadworks_version := 0
+var yield_cell := Callable()    # Traffic.yield_cell: попросити агента звільнити клітинку
 var random_roadworks := true
 var max_random_roadworks := 5
 var _rw_timer := 6.0
@@ -51,6 +56,8 @@ var _light_t := 0.0
 
 var selected_houses: Array[House] = []
 var hover_cell := Vector2i(-1, -1)
+var hover_pos := Vector2(-1, -1)
+var hover_houses: Array = []
 var robot: Node = null          # Robot, для малювання маркерів замовлень
 var _flash := {}                # House.id -> секунд показувати «доставлено»
 var _font: Font
@@ -73,14 +80,36 @@ func _ready() -> void:
 
 # ---------------------------------------------------------------- завантаження
 
-func load_city(path := MAP_FILE) -> void:
+## Завантажити карту. Повертає текст помилки або "" (гра покаже помилку замість падіння).
+func load_city(path := MAP_FILE) -> String:
+    if not FileAccess.file_exists(path):
+        return "Файл карти не знайдено: %s" % path
     var text := FileAccess.get_file_as_string(path)
-    var data: Dictionary = JSON.parse_string(text)
+    var json := JSON.new()
+    if json.parse(text) != OK:
+        return "Файл карти %s пошкоджений: %s (рядок %d)" % [path, json.get_error_message(), json.get_error_line()]
+    if not json.data is Dictionary:
+        return "Файл карти %s має неправильний формат (очікувався об'єкт JSON)" % path
+    var data: Dictionary = json.data
+    for key in ["w", "h", "meters_per_cell", "streets", "road", "base", "buildings"]:
+        if not data.has(key):
+            return "У файлі карти %s немає поля «%s»" % [path, key]
+    var err := _parse_city(data)
+    if err != "":
+        return "Файл карти %s: %s" % [path, err]
+    if road_cells.is_empty() or houses.is_empty():
+        return "Файл карти %s не містить доріг або адрес" % path
+    return ""
+
+
+func _parse_city(data: Dictionary) -> String:
+    if not (data["base"] is Dictionary and data["base"].has("door")):
+        return "немає дверей бази"
     W = data["w"]
     H = data["h"]
     meters_per_cell = data["meters_per_cell"]
-    city_name = data["name"]
-    attribution = data["attribution"]
+    city_name = str(data.get("name", "місто"))
+    attribution = str(data.get("attribution", ""))
     Economics.meters_per_cell = meters_per_cell
     _streets.assign(data["streets"])
 
@@ -92,20 +121,23 @@ func load_city(path := MAP_FILE) -> void:
         road_cells.append(c)
 
     _road_lines.clear()
-    for l in data["road_lines"]:
+    for l in data.get("road_lines", []):
         _road_lines.append([int(l["rank"]), _pts(l["pts"])])
     _labels = data.get("labels", [])
     _green.clear()
-    for p in data["green"]:
+    for p in data.get("green", []):
         _green.append(_pts(p))
     _water.clear()
-    for p in data["water"]:
+    for p in data.get("water", []):
         _water.append(_pts(p))
 
     base_cell = Vector2i(int(data["base"]["door"][0]), int(data["base"]["door"][1]))
 
+    if not _road.has(base_cell):
+        return "двері бази не на дорозі"
     houses.clear()
-    house_by_cell.clear()
+    house_cells.clear()
+    _pick_index.clear()
     _other_buildings.clear()
     for b in data["buildings"]:
         var poly := _pts(b["poly"])
@@ -126,8 +158,9 @@ func load_city(path := MAP_FILE) -> void:
         for c in b["cells"]:
             var cc := Vector2i(int(c[0]), int(c[1]))
             h.cells.append(cc)
-            if not house_by_cell.has(cc):
-                house_by_cell[cc] = h
+            if not house_cells.has(cc):
+                house_cells[cc] = []
+            house_cells[cc].append(h)
         h.cell = h.cells[0]
         var sum := Vector2.ZERO
         for p in poly:
@@ -135,13 +168,36 @@ func load_city(path := MAP_FILE) -> void:
         h.center = sum / maxf(1.0, poly.size())
         h.color = KIND_COLORS.get(h.kind, DEFAULT_HOUSE_COLOR)
         houses.append(h)
+        _index_for_pick(h)
 
     lights.clear()
     var rng := RandomNumberGenerator.new()
     rng.seed = 12345
-    for l in data["lights"]:
+    for l in data.get("lights", []):
         lights[Vector2i(int(l[0]), int(l[1]))] = rng.randf() * LIGHT_PERIOD
     _static.queue_redraw()
+    return ""
+
+
+func _index_for_pick(h: House) -> void:
+    var cells_set := {}
+    for c in h.cells:
+        cells_set[c] = true
+    if h.polygon.size() >= 3:
+        var lo := h.polygon[0]
+        var hi := h.polygon[0]
+        for p in h.polygon:
+            lo = lo.min(p)
+            hi = hi.max(p)
+        var a := world_to_cell(lo)
+        var b := world_to_cell(hi)
+        for y in range(a.y, b.y + 1):
+            for x in range(a.x, b.x + 1):
+                cells_set[Vector2i(x, y)] = true
+    for c in cells_set:
+        if not _pick_index.has(c):
+            _pick_index[c] = []
+        _pick_index[c].append(h)
 
 
 func _pts(flat: Array) -> PackedVector2Array:
@@ -185,6 +241,30 @@ func is_red_for(c: Vector2i, dir: Vector2i) -> bool:
     if not traffic_lights or not lights.has(c):
         return false
     return (absi(dir.x) >= absi(dir.y)) != horizontal_green(c)
+
+
+## Де робот зупиняється, щоб віддати посилку: біля дверей, а якщо там ремонт —
+## на сусідній вільній клітинці дороги.
+func stop_cell(door: Vector2i) -> Vector2i:
+    if is_drivable(door):
+        return door
+    for d in Pathfinder.DIRS:
+        if is_drivable(door + d):
+            return door + d
+    return door
+
+
+## Будинки під точкою p (координати карти). Спершу точне потрапляння в контур;
+## якщо курсор поза всіма контурами — усі будинки цієї клітинки.
+func pick_houses(p: Vector2) -> Array:
+    var c := world_to_cell(p)
+    var hits: Array = []
+    for h in _pick_index.get(c, []):
+        if h.polygon.size() >= 3 and Geometry2D.is_point_in_polygon(p, h.polygon):
+            hits.append(h)
+    if hits.is_empty():
+        hits = (house_cells.get(c, []) as Array).duplicate()
+    return hits
 
 
 func near_base(c: Vector2i, r: int) -> bool:
@@ -234,16 +314,33 @@ func can_place_roadworks(c: Vector2i) -> bool:
 
 func toggle_roadworks(c: Vector2i) -> void:
     if roadworks.has(c):
-        roadworks.erase(c)
-        GameLog.add("Перешкоду прибрано: " + street_name(c))
+        remove_roadworks(c)
     elif can_place_roadworks(c):
         roadworks[c] = -1.0
-        GameLog.add("[color=#ffb347]Гравець перекрив дорогу:[/color] " + street_name(c))
+        _roadworks_changed()
+        GameLog.add("[color=#ffb347]Гравець перекрив дорогу:[/color] %s (%d, %d)" % [street_name(c), c.x, c.y])
     elif is_road(c):
         GameLog.add("Тут не можна поставити перешкоду (зайнято або поруч із базою)")
 
 
-func _process(delta: float) -> void:
+func remove_roadworks(c: Vector2i) -> void:
+    if roadworks.erase(c):
+        _roadworks_changed()
+        GameLog.add("Перешкоду прибрано: " + street_name(c))
+
+
+func _roadworks_changed() -> void:
+    roadworks_version += 1
+    roadworks_changed.emit()
+
+
+func _process(_delta: float) -> void:
+    queue_redraw()
+    _overlay.queue_redraw()
+
+
+## Один крок симуляції (фіксований dt): світлофори, ремонти, анімація доставки.
+func sim_tick(delta: float) -> void:
     _light_t += delta
     for c in roadworks.keys():
         var left: float = roadworks[c]
@@ -252,6 +349,7 @@ func _process(delta: float) -> void:
         left -= delta
         if left <= 0.0:
             roadworks.erase(c)
+            _roadworks_changed()
             GameLog.add("Ремонт завершено: " + street_name(c))
         else:
             roadworks[c] = left
@@ -267,9 +365,6 @@ func _process(delta: float) -> void:
         if _flash[id] <= 0.0:
             _flash.erase(id)
 
-    queue_redraw()
-    _overlay.queue_redraw()
-
 
 func _spawn_random_roadworks() -> void:
     var temp := 0
@@ -283,6 +378,7 @@ func _spawn_random_roadworks() -> void:
         if near_base(c, 4) or road_rank(c) < 2 or not can_place_roadworks(c):
             continue
         roadworks[c] = randf_range(18.0, 35.0)
+        _roadworks_changed()
         GameLog.add("[color=#ffb347]Дорожні роботи:[/color] " + street_name(c))
         return
 
@@ -294,19 +390,29 @@ func flash_house(h: House) -> void:
 # ---------------------------------------------------------------- ввід
 
 func _unhandled_input(event: InputEvent) -> void:
+    if not (event is InputEventMouse):
+        return
+    # make_input_local враховує камеру (масштаб, зсув) і масштабування вікна
+    var p: Vector2 = (make_input_local(event) as InputEventMouse).position
     if event is InputEventMouseMotion:
-        hover_cell = world_to_cell(get_local_mouse_position())
+        hover_pos = p
+        hover_cell = world_to_cell(p)
+        hover_houses = pick_houses(p) if in_bounds(hover_cell) else []
     elif event is InputEventMouseButton and event.pressed:
-        var c := world_to_cell(get_local_mouse_position())
+        var c := world_to_cell(p)
         if not in_bounds(c):
             return
-        if event.button_index == MOUSE_BUTTON_LEFT and house_by_cell.has(c):
+        var hits := pick_houses(p) if event.button_index == MOUSE_BUTTON_LEFT else []
+        if not hits.is_empty():
             var mode := 0
             if event.ctrl_pressed or event.meta_pressed:
                 mode = 1
             elif event.shift_pressed:
                 mode = 2
-            house_clicked.emit(house_by_cell[c], mode)
+            if hits.size() == 1:
+                house_clicked.emit(hits[0], mode)
+            else:
+                house_ambiguous.emit(hits, mode)
             get_viewport().set_input_as_handled()
         elif event.button_index == MOUSE_BUTTON_RIGHT and is_road(c):
             toggle_roadworks(c)
@@ -400,8 +506,7 @@ func _draw() -> void:
     # вибрані будинки
     for h in selected_houses:
         _outline(h, Color("#ffe066"), 2.5)
-    if house_by_cell.has(hover_cell):
-        var hh: House = house_by_cell[hover_cell]
+    for hh: House in hover_houses:
         if not selected_houses.has(hh):
             _outline(hh, Color(1, 1, 1, 0.9), 1.5)
 
@@ -479,8 +584,13 @@ func _draw_overlay() -> void:
     if not in_bounds(hover_cell):
         return
     var lines: Array[String] = []
-    if house_by_cell.has(hover_cell):
-        var h: House = house_by_cell[hover_cell]
+    if hover_houses.size() > 1:
+        lines.append("Тут %d адрес:" % hover_houses.size())
+        for hh: House in hover_houses.slice(0, 5):
+            lines.append("  " + hh.address())
+        lines.append("Клікни — обрати адресу зі списку")
+    elif hover_houses.size() == 1:
+        var h: House = hover_houses[0]
         lines.append(h.address())
         lines.append("  " + (h.title if h.title != "" else h.kind_label()))
         if robot != null:
