@@ -405,33 +405,132 @@ func flash_house(h: House) -> void:
 # ввід
 
 func _unhandled_input(event: InputEvent) -> void:
-    if not (event is InputEventMouse):
-        return
+    if not (event is InputEventMouse) or not is_visible_in_tree():
+        return   # у 3D-вигляді карта схована — клік обробляє View3D
     # make_input_local враховує камеру (масштаб, зсув) і масштабування вікна
     var p: Vector2 = (make_input_local(event) as InputEventMouse).position
     if event is InputEventMouseMotion:
-        hover_pos = p
-        hover_cell = world_to_cell(p)
-        hover_houses = pick_houses(p) if in_bounds(hover_cell) else []
+        hover_at(p)
     elif event is InputEventMouseButton and event.pressed:
-        var c := world_to_cell(p)
-        if not in_bounds(c):
-            return
-        var hits := pick_houses(p) if event.button_index == MOUSE_BUTTON_LEFT else []
-        if not hits.is_empty():
-            var mode := 0
-            if event.ctrl_pressed or event.meta_pressed:
-                mode = 1
-            elif event.shift_pressed:
-                mode = 2
-            if hits.size() == 1:
-                house_clicked.emit(hits[0], mode)
-            else:
-                house_ambiguous.emit(hits, mode)
+        if click_at(p, event.button_index, event.ctrl_pressed or event.meta_pressed, event.shift_pressed):
             get_viewport().set_input_as_handled()
-        elif event.button_index == MOUSE_BUTTON_RIGHT and is_road(c):
-            toggle_roadworks(c)
-            get_viewport().set_input_as_handled()
+
+
+## Курсор над точкою p (координати карти). hits — будинки під курсором, якщо їх уже знайшов 3D-вигляд.
+func hover_at(p: Vector2, hits = null) -> void:
+    hover_pos = p
+    hover_cell = world_to_cell(p)
+    if hits != null:
+        hover_houses = hits
+    else:
+        hover_houses = pick_houses(p) if in_bounds(hover_cell) else []
+
+
+func clear_hover() -> void:
+    hover_cell = Vector2i(-1, -1)
+    hover_houses = []
+
+
+## Клік у точці p (координати карти) — спільний для 2D і 3D. Повертає true, якщо клік оброблено.
+## hits — будинки під курсором, якщо їх уже знайшов 3D-вигляд (промінь у дах чи стіну).
+func click_at(p: Vector2, button: int, ctrl: bool, shift: bool, hits = null) -> bool:
+    var c := world_to_cell(p)
+    if not in_bounds(c):
+        return false
+    var list: Array = []
+    if button == MOUSE_BUTTON_LEFT:
+        list = hits if hits != null else pick_houses(p)
+    if not list.is_empty():
+        var mode := 0
+        if ctrl:
+            mode = 1
+        elif shift:
+            mode = 2
+        if list.size() == 1:
+            house_clicked.emit(list[0], mode)
+        else:
+            house_ambiguous.emit(list, mode)
+        return true
+    if button == MOUSE_BUTTON_RIGHT and is_road(c):
+        toggle_roadworks(c)
+        return true
+    return false
+
+
+## Текст підказки під курсором (спільний для 2D і 3D). Порожній — підказки немає.
+func hover_lines() -> Array[String]:
+    var lines: Array[String] = []
+    if not in_bounds(hover_cell):
+        return lines
+    if hover_houses.size() > 1:
+        lines.append("Тут %d адрес:" % hover_houses.size())
+        for hh: House in hover_houses.slice(0, 5):
+            lines.append("  " + hh.address())
+        lines.append("Клікни — обрати адресу зі списку")
+    elif hover_houses.size() == 1:
+        var h: House = hover_houses[0]
+        lines.append(h.address())
+        lines.append("  " + (h.title if h.title != "" else h.kind_label()))
+        if robot != null:
+            for o: Order in robot.cargo:
+                if o.house == h and o.status == Order.Status.PENDING:
+                    lines.append("  чекає: " + o.product_name() + (" (терміново)" if o.urgent else ""))
+        lines.append("ЛКМ — обрати,  Ctrl+ЛКМ — додати до вибору")
+        lines.append("Shift+ЛКМ — одразу завантажити товар")
+    elif is_road(hover_cell):
+        lines.append(street_name(hover_cell))
+        if hover_cell == base_cell:
+            lines.append("Зарядна станція бази")
+        elif lights.has(hover_cell) and traffic_lights:
+            lines.append("Перехрестя зі світлофором")
+        elif roadworks.has(hover_cell):
+            lines.append("ПКМ — прибрати перешкоду")
+        else:
+            lines.append("ПКМ — перекрити дорогу")
+    return lines
+
+
+## Кольори світлофора: [для руху вздовж X, для руху вздовж Y] (жовтий — перед перемиканням).
+func light_colors(c: Vector2i) -> Array[Color]:
+    var hg := horizontal_green(c)
+    var phase := fmod(_light_t + float(lights[c]), LIGHT_PERIOD * 0.5)
+    var yellow := phase > LIGHT_PERIOD * 0.5 - 1.0
+    var green_col := Color("#ffd166") if yellow else Color("#57e389")
+    var red_col := Color("#ff4d4d")
+    return [green_col if hg else red_col, red_col if hg else green_col]
+
+
+## Дані для 3D-вигляду (лише читання).
+func road_lines() -> Array:
+    return _road_lines
+
+
+func street_labels() -> Array:
+    return _labels
+
+
+func other_buildings() -> Array[PackedVector2Array]:
+    return _other_buildings
+
+
+func base_polygon() -> PackedVector2Array:
+    return _base_polygon
+
+
+func green_areas() -> Array[PackedVector2Array]:
+    return _green
+
+
+func water_areas() -> Array[PackedVector2Array]:
+    return _water
+
+
+func flashes() -> Dictionary:
+    return _flash
+
+
+func light_time() -> float:
+    return _light_t
 
 
 # малювання
@@ -543,13 +642,9 @@ func _outline(h: House, col: Color, width: float) -> void:
 
 func _draw_light(c: Vector2i) -> void:
     var ctr := cell_center(c)
-    var hg := horizontal_green(c)
-    var phase := fmod(_light_t + float(lights[c]), LIGHT_PERIOD * 0.5)
-    var yellow := phase > LIGHT_PERIOD * 0.5 - 1.0
-    var green_col := Color("#ffd166") if yellow else Color("#57e389")
-    var red_col := Color("#ff4d4d")
-    var h_col := green_col if hg else red_col
-    var v_col := red_col if hg else green_col
+    var cols := light_colors(c)
+    var h_col := cols[0]
+    var v_col := cols[1]
     # стоп-лінії: ліворуч/праворуч — для руху вздовж X, згори/знизу — вздовж Y
     var e := CELL * 0.5
     var l := 5.0
@@ -596,35 +691,8 @@ func _draw_order_pins() -> void:
 
 
 func _draw_overlay() -> void:
-    if not in_bounds(hover_cell):
-        return
-    var lines: Array[String] = []
-    if hover_houses.size() > 1:
-        lines.append("Тут %d адрес:" % hover_houses.size())
-        for hh: House in hover_houses.slice(0, 5):
-            lines.append("  " + hh.address())
-        lines.append("Клікни — обрати адресу зі списку")
-    elif hover_houses.size() == 1:
-        var h: House = hover_houses[0]
-        lines.append(h.address())
-        lines.append("  " + (h.title if h.title != "" else h.kind_label()))
-        if robot != null:
-            for o: Order in robot.cargo:
-                if o.house == h and o.status == Order.Status.PENDING:
-                    lines.append("  чекає: " + o.product_name() + (" (терміново)" if o.urgent else ""))
-        lines.append("ЛКМ — обрати,  Ctrl+ЛКМ — додати до вибору")
-        lines.append("Shift+ЛКМ — одразу завантажити товар")
-    elif is_road(hover_cell):
-        lines.append(street_name(hover_cell))
-        if hover_cell == base_cell:
-            lines.append("Зарядна станція бази")
-        elif lights.has(hover_cell) and traffic_lights:
-            lines.append("Перехрестя зі світлофором")
-        elif roadworks.has(hover_cell):
-            lines.append("ПКМ — прибрати перешкоду")
-        else:
-            lines.append("ПКМ — перекрити дорогу")
-    else:
+    var lines := hover_lines()
+    if lines.is_empty():
         return
     var fs := 13
     var w := 0.0

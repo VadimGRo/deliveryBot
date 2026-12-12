@@ -995,6 +995,33 @@ func _finish_trip() -> void:
 
 # малювання
 
+## Для 2D і 3D-вигляду: двері, які ще треба відвідати, у порядку об'їзду (на базі — з плану).
+func stop_order() -> Array[Vector2i]:
+    var order: Array[Vector2i] = []
+    if is_home():
+        if not preview.is_empty():
+            order.assign(preview["doors"])
+    else:
+        if not going_home and state != State.PLANNING:
+            order.append(goal_door)
+        order.append_array(stops)
+    return order
+
+
+## Для 3D-вигляду: двері термінових адрес.
+func urgent_doors() -> Dictionary:
+    return _urgent_doors()
+
+
+## Для 3D-вигляду: що зараз бачить сенсор. kind: 0 — нічого, 1 — перешкода, 2 — червоне світло.
+func sensor() -> Dictionary:
+    return {"cell": _sensor_cell, "kind": _sensor_kind}
+
+
+func anim_time() -> float:
+    return _anim_t
+
+
 func _draw() -> void:
     # попередній план рейсу (на базі)
     if is_home() and not preview.is_empty():
@@ -1009,24 +1036,23 @@ func _draw() -> void:
             pts.append(map.cell_center(c))
         draw_polyline(pts, Color(0.1, 0.1, 0.15, 0.6), 5.0, true)
         draw_polyline(pts, Color(0.25, 0.9, 1.0, 0.95), 3.0, true)
-        draw_circle(map.cell_center(goal), 4, Color(0.25, 0.9, 1.0))
+        draw_circle(map.cell_center(goal if going_home else goal_door), 4, Color(0.25, 0.9, 1.0))
 
     # номери зупинок у порядку об'їзду
-    var order: Array[Vector2i] = []
-    if is_home():
-        if not preview.is_empty():
-            order.assign(preview["doors"])
-    else:
-        if not going_home and state != State.PLANNING:
-            order.append(goal_door)
-        order.append_array(stops)
+    var order := stop_order()
     var urgent := _urgent_doors()
     for i in order.size():
         var c := map.cell_center(order[i])
-        var ring := Color("#ff8fab") if urgent.has(order[i]) else Color(0.25, 0.9, 1.0)
-        draw_circle(c, 8, Color(0.06, 0.07, 0.09, 0.9))
-        draw_circle(c, 8, ring, false, 1.5, true)
-        draw_string(ThemeDB.fallback_font, c + Vector2(-20, 4), str(i + 1), HORIZONTAL_ALIGNMENT_CENTER, 40, 10, Color.WHITE)
+        var is_next := i == 0 and (is_home() or not going_home)
+        var ink := Color("#18242f")
+        var accent := Color("#ff96b7") if urgent.has(order[i]) else Color("#67e0f2")
+        var radius := 11.0 if is_next else 9.5
+        draw_circle(c, radius + 1.5, ink, true, -1.0, true)
+        draw_circle(c, radius, accent if is_next else ink, true, -1.0, true)
+        if not is_next:
+            draw_circle(c, radius, accent, false, 2.0, true)
+        draw_string(ThemeDB.fallback_font, c + Vector2(-20, 4), str(i + 1),
+            HORIZONTAL_ALIGNMENT_CENTER, 40, 13, ink if is_next else Color.WHITE)
 
     # «сенсори»: зона огляду попереду і те, що зупинило робота
     if state in [State.DRIVING, State.WAITING]:
@@ -1046,6 +1072,9 @@ func _draw() -> void:
         draw_rect(r, Color("#ff4d4d") if _sensor_kind == 1 else Color("#ffd166"), false, 3.0)
 
     # сам робот
+    var halo_radius := maxf(15.5, 19.0 * body_size)
+    draw_circle(pos, halo_radius + 2.0, Color("#18242f"), true, -1.0, true)
+    draw_circle(pos, halo_radius, Color("#ffd16a"), false, 2.3, true)
     var body := body_color
     if is_stranded():
         body = Color("#ff9b9b")
