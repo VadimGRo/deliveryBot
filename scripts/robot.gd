@@ -77,6 +77,7 @@ var _sensor_kind := 0               # 0 — нічого, 1 — перешкод
 var _fields := {}                   # кеш полів відстаней: клітинка -> {клітинка: відстань}
 var _fields_version := -1
 var _anim_t := 0.0
+var dock := 1.0                     # 0 — на дорозі біля бази, 1 — заїхав у гараж (лише показ, логіка не читає)
 var _leg_switched := false          # _route_energy_ok перемкнув рейс на підзарядку
 
 var preview := {}                    # актуальний план, поки робот на базі (карта, панель і кнопка старту беруть його)
@@ -573,6 +574,32 @@ func sim_tick(delta: float) -> void:
             if _timer <= 0.0:
                 _timer = HOME_RECHECK
                 _try_resume_home()
+    _update_dock(delta)
+
+
+## Між рейсами й під час зарядки на базі робот на екрані заїжджає в гараж, а на рейс — виїжджає.
+## Для логіки він і далі стоїть на клітинці дверей бази (cell, pos не змінюються).
+func _update_dock(delta: float) -> void:
+    var parked := cell == map.base_cell and not _moving and state in [State.AT_BASE, State.CHARGING]
+    dock = move_toward(dock, 1.0 if parked else 0.0, delta * (1.0 if parked else 2.5))
+
+
+func _dock_t() -> float:
+    return smoothstep(0.0, 1.0, dock)
+
+
+## Де малювати робота (з урахуванням заїзду в гараж).
+func draw_pos() -> Vector2:
+    if dock <= 0.0:
+        return pos
+    return pos.lerp(map.base_dock, _dock_t())
+
+
+## Куди дивиться робот на екрані: у гаражі — носом від дверей усередину.
+func draw_heading() -> float:
+    if dock <= 0.0 or map.base_dock.distance_to(pos) < 0.5:
+        return heading
+    return lerp_angle(heading, (map.base_dock - map.cell_center(map.base_cell)).angle(), _dock_t())
 
 
 func _next_leg() -> void:
@@ -1023,6 +1050,7 @@ func anim_time() -> float:
 
 
 func _draw() -> void:
+    var dp := draw_pos()
     # попередній план рейсу (на базі)
     if is_home() and not preview.is_empty():
         var line: PackedVector2Array = preview["line"]
@@ -1031,7 +1059,7 @@ func _draw() -> void:
 
     # маршрут до поточної цілі
     if state in [State.DRIVING, State.WAITING] and not path.is_empty():
-        var pts := PackedVector2Array([pos])
+        var pts := PackedVector2Array([dp])
         for c in path:
             pts.append(map.cell_center(c))
         draw_polyline(pts, Color(0.1, 0.1, 0.15, 0.6), 5.0, true)
@@ -1050,9 +1078,9 @@ func _draw() -> void:
 
     # «сенсори»: зона огляду попереду і те, що зупинило робота
     if state in [State.DRIVING, State.WAITING]:
-        var cone := PackedVector2Array([pos])
+        var cone := PackedVector2Array([dp])
         for k in 7:
-            cone.append(pos + Vector2.from_angle(heading - 0.6 + k * 0.2) * 34.0)
+            cone.append(dp + Vector2.from_angle(heading - 0.6 + k * 0.2) * 34.0)
         draw_colored_polygon(cone, Color(0.3, 0.9, 1.0, 0.10))
     # перешкоди, що відрізали дорогу на базу: пульсуюча рамка і лінія від робота
     if not blockers.is_empty():
@@ -1060,7 +1088,7 @@ func _draw() -> void:
         for b in blockers:
             var br := Rect2(Vector2(b) * CityMap.CELL, Vector2(CityMap.CELL, CityMap.CELL)).grow(3.0 + 3.0 * pulse)
             draw_rect(br, Color(1, 0.2, 0.2, 0.5 + 0.5 * pulse), false, 3.0)
-        draw_dashed_line(pos, map.cell_center(blockers[0]), Color(1, 0.3, 0.3, 0.9), 2.0, 6.0)
+        draw_dashed_line(dp, map.cell_center(blockers[0]), Color(1, 0.3, 0.3, 0.9), 2.0, 6.0)
     if state == State.WAITING and _sensor_kind != 0:
         var r := Rect2(Vector2(_sensor_cell) * CityMap.CELL, Vector2(CityMap.CELL, CityMap.CELL)).grow(-2)
         draw_rect(r, Color("#ff4d4d") if _sensor_kind == 1 else Color("#ffd166"), false, 3.0)
@@ -1073,7 +1101,7 @@ func _draw() -> void:
         body = Color("#ffd166")
     elif state == State.CHARGING:
         body = Color("#9fd3f0")
-    draw_set_transform(pos, heading, Vector2(body_size, body_size))
+    draw_set_transform(dp, draw_heading(), Vector2(body_size, body_size))
     draw_rect(Rect2(-12, -15, 9, 5), Color("#1e222a"))
     draw_rect(Rect2(3, -15, 9, 5), Color("#1e222a"))
     draw_rect(Rect2(-12, 10, 9, 5), Color("#1e222a"))
@@ -1091,14 +1119,14 @@ func _draw() -> void:
     draw_set_transform(Vector2.ZERO)
 
     # індикатор заряду
-    var bp := pos + Vector2(-9, -15)
+    var bp := dp + Vector2(-9, -15)
     draw_rect(Rect2(bp, Vector2(18, 3)), Color(0, 0, 0, 0.6))
     var bc := Color("#7ee081") if battery > 50 else (Color("#ffd166") if battery > 20 else Color("#ff6b6b"))
     draw_rect(Rect2(bp, Vector2(18 * battery / 100.0, 3)), bc)
 
     if is_stranded():
-        draw_circle(pos + Vector2(11, -13), 6, Color("#ff4d4d"))
-        draw_string(ThemeDB.fallback_font, pos + Vector2(1, -9), "!", HORIZONTAL_ALIGNMENT_CENTER, 20, 11, Color.WHITE)
+        draw_circle(dp + Vector2(11, -13), 6, Color("#ff4d4d"))
+        draw_string(ThemeDB.fallback_font, dp + Vector2(1, -9), "!", HORIZONTAL_ALIGNMENT_CENTER, 20, 11, Color.WHITE)
     elif state == State.WAITING:
-        draw_circle(pos + Vector2(11, -13), 5, Color("#ffd166"))
-        draw_string(ThemeDB.fallback_font, pos + Vector2(1, -9), "!", HORIZONTAL_ALIGNMENT_CENTER, 20, 10, Color.BLACK)
+        draw_circle(dp + Vector2(11, -13), 5, Color("#ffd166"))
+        draw_string(ThemeDB.fallback_font, dp + Vector2(1, -9), "!", HORIZONTAL_ALIGNMENT_CENTER, 20, 10, Color.BLACK)

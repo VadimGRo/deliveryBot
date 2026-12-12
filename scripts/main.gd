@@ -258,7 +258,7 @@ func _update_camera(real_delta: float) -> void:
         cam.position += move.normalized() * 600.0 / cam.zoom.x * real_delta
         _clamp_camera()
     if follow_robot:
-        var target := map.position + robot.pos
+        var target := map.position + robot.draw_pos()
         cam.position = cam.position.lerp(target, minf(1.0, 6.0 * real_delta))
         _clamp_camera()
 

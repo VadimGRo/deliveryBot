@@ -436,12 +436,14 @@ func _build_buildings() -> void:
         var floors := floors_for(h.kind, h.polygon, h.id + 17)
         var height := floors * FLOOR_H
         heights[h.id] = height
-        _add_prism(walls, roofs, h.polygon, height, wall_color(h.kind, h.id), floors > 1 or h.kind == "", ROOF_PALETTE[(h.id * 7919) % ROOF_PALETTE.size()])
+        for part in _outside_garage(h.polygon):
+            _add_prism(walls, roofs, part, height, wall_color(h.kind, h.id), floors > 1 or h.kind == "", ROOF_PALETTE[(h.id * 7919) % ROOF_PALETTE.size()])
     var i := 0
     for p in map.other_buildings():
         i += 1
         var floors := floors_for("", p, 100000 + i)
-        _add_prism(walls, roofs, p, floors * FLOOR_H, wall_color("", i * 31).lerp(Color("#bdb8b0"), 0.4), floors > 1, ROOF_PALETTE[(i * 7919) % ROOF_PALETTE.size()])
+        for part in _outside_garage(p):
+            _add_prism(walls, roofs, part, floors * FLOOR_H, wall_color("", i * 31).lerp(Color("#bdb8b0"), 0.4), floors > 1, ROOF_PALETTE[(i * 7919) % ROOF_PALETTE.size()])
     walls.generate_normals()
     roofs.generate_normals()
     _mesh_instance(walls.commit(), _vc_mat(_window_texture()))
@@ -450,7 +452,21 @@ func _build_buildings() -> void:
     _mesh_instance(roofs.commit(), rm)
 
 
-func _add_prism(walls: SurfaceTool, roofs: SurfaceTool, poly: PackedVector2Array, h: float, col: Color, windows: bool, roof := Color(0, 0, 0, 0)) -> void:
+## Частини контуру поза гаражем бази: центр міста щільний, тож сусідні будинки «підрізаються»,
+## щоб робот у гаражі не стояв усередині чужої стіни.
+func _outside_garage(poly: PackedVector2Array) -> Array[PackedVector2Array]:
+    var res: Array[PackedVector2Array] = []
+    var garage := map.garage_corners()
+    if poly.size() < 3 or Geometry2D.intersect_polygons(poly, garage).is_empty():
+        res.append(poly)
+        return res
+    for part in Geometry2D.clip_polygons(poly, garage):
+        if not Geometry2D.is_polygon_clockwise(part) or Geometry2D.is_polygon_clockwise(poly):
+            res.append(part)
+    return res
+
+
+func _add_prism(walls: SurfaceTool, roofs: SurfaceTool, poly: PackedVector2Array, h: float, col: Color, windows: bool, roof := Color(0, 0, 0, 0), y0 := 0.0) -> void:
     if poly.size() < 3:
         return
     var tri := Geometry2D.triangulate_polygon(poly)
@@ -473,7 +489,7 @@ func _add_prism(walls: SurfaceTool, roofs: SurfaceTool, poly: PackedVector2Array
         var uv := [Vector2(u0, vt), Vector2(u1, vt), Vector2(u1, 0), Vector2(u0, 0)]
         if not windows:
             uv = [Vector2(0.02, 0.02), Vector2(0.03, 0.02), Vector2(0.03, 0.03), Vector2(0.02, 0.03)]
-        var v := [Vector3(a.x, 0, a.y), Vector3(b.x, 0, b.y), Vector3(b.x, h, b.y), Vector3(a.x, h, a.y)]
+        var v := [Vector3(a.x, y0, a.y), Vector3(b.x, y0, b.y), Vector3(b.x, h, b.y), Vector3(a.x, h, a.y)]
         for k in [0, 1, 2, 0, 2, 3]:
             walls.set_color(cols[k])
             walls.set_uv(uv[k])
@@ -563,39 +579,69 @@ func _build_trees() -> void:
 
 # база, підписи, світлофори
 
+## База — гараж під розмір робота: в'їзд із боку дороги, скляні дах і боки (робота видно на зарядці),
+## суцільна задня стіна. Справжній контур будівлі бази лишається підлогою.
 func _build_base() -> void:
     var bp := map.base_polygon()
+    var dock := map.base_dock
+    const ROOF_Y := 28.0
+    var g := map.garage_corners()
+    var st := SurfaceTool.new()
+    st.begin(Mesh.PRIMITIVE_TRIANGLES)
     if bp.size() >= 3:
-        var walls := SurfaceTool.new()
-        walls.begin(Mesh.PRIMITIVE_TRIANGLES)
-        _add_prism(walls, walls, bp, 14.0, Color("#2d6a8f"), false)
-        walls.generate_normals()
-        _mesh_instance(walls.commit(), _vc_mat())
-    var c := map.cell_center(map.base_cell)
+        _flat_poly(st, bp, 0.9, Color("#39424e"))
+    _flat_poly(st, g, 0.95, Color("#2b3440"))
+    _wall(st, g[2], g[3], 0.0, ROOF_Y, Color("#2d6a8f"))          # задня стіна
+    for side in [[g[1], g[2]], [g[3], g[0]]]:                     # низ бічних стін
+        _wall(st, side[0], side[1], 0.0, 4.0, Color("#2d6a8f"))
+    _wall(st, g[0], g[1], ROOF_Y - 5.0, ROOF_Y, Color("#2d6a8f"))  # балка над в'їздом
+    st.generate_normals()
+    _mesh_instance(st.commit(), _vc_mat())
+    var glass := SurfaceTool.new()
+    glass.begin(Mesh.PRIMITIVE_TRIANGLES)
+    _flat_poly(glass, g, ROOF_Y, Color(0.4, 0.75, 0.95, 0.4))
+    for side in [[g[1], g[2]], [g[3], g[0]]]:
+        _wall(glass, side[0], side[1], 4.0, ROOF_Y, Color(0.55, 0.85, 1.0, 0.25))
+    glass.generate_normals()
+    var gm := _vc_mat()
+    gm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+    gm.roughness = 0.15
+    gm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+    _mesh_instance(glass.commit(), gm, null, false)
+    var pillar := _box(Vector3(2.0, ROOF_Y, 2.0))
+    for v in g:
+        var pm := _mesh_instance(pillar, _mat(Color("#d7dde3")))
+        pm.position = Vector3(v.x, ROOF_Y * 0.5, v.y)
+    var strip := SurfaceTool.new()
+    strip.begin(Mesh.PRIMITIVE_TRIANGLES)
+    _ribbon(strip, PackedVector2Array([g[0], g[1], g[2], g[3], g[0]]), 0.9, ROOF_Y + 0.3, Color("#7fe3ff"))
+    _mesh_instance(strip.commit(), _mat(Color("#7fe3ff"), 2.5, true), null, false)
+    # зарядна площадка там, де стоїть робот у гаражі
     var pad := CylinderMesh.new()
-    pad.top_radius = 8.0
-    pad.bottom_radius = 8.0
-    pad.height = 0.6
+    pad.top_radius = 7.0
+    pad.bottom_radius = 7.0
+    pad.height = 0.5
     var pi := _mesh_instance(pad, _mat(Color("#2d6a8f")), null, false)
-    pi.position = Vector3(c.x, 1.0, c.y)
+    pi.position = Vector3(dock.x, 1.1, dock.y)
     var ring := TorusMesh.new()
-    ring.inner_radius = 6.8
-    ring.outer_radius = 8.0
+    ring.inner_radius = 6.0
+    ring.outer_radius = 7.2
     var ri := _mesh_instance(ring, _mat(Color("#7fe3ff"), 2.0), null, false)
-    ri.position = Vector3(c.x, 1.4, c.y)
-    var center := c
-    if bp.size() >= 3:
-        center = Vector2.ZERO
-        for v in bp:
-            center += v
-        center /= bp.size()
+    ri.position = Vector3(dock.x, 1.4, dock.y)
     var l := _label("БАЗА", 64, Color.WHITE, Color("#123047"))
-    l.position = Vector3(center.x, 26.0, center.y)
+    l.position = Vector3(dock.x, ROOF_Y + 12.0, dock.y)
     l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
     l.no_depth_test = true
     l.render_priority = 4
     l.pixel_size = 0.16
     add_child(l)
+
+
+func _wall(st: SurfaceTool, a: Vector2, b: Vector2, y0: float, y1: float, col: Color) -> void:
+    st.set_color(col)
+    var v := [Vector3(a.x, y0, a.y), Vector3(b.x, y0, b.y), Vector3(b.x, y1, b.y), Vector3(a.x, y1, a.y)]
+    for k in [0, 1, 2, 0, 2, 3]:
+        st.add_vertex(v[k])
 
 
 func _label(text: String, font_size: int, col: Color, outline: Color) -> Label3D:
@@ -860,10 +906,12 @@ func _ray_hit_house(from: Vector3, dir: Vector3, t_ground: float, h: House) -> f
         return INF
     var top: float = heights[h.id]
     var best := INF
+    var garage := map.garage_corners()
     var t_roof := (top - from.y) / dir.y
     if t_roof >= 0.0:
         var r := from + dir * t_roof
-        if Geometry2D.is_point_in_polygon(Vector2(r.x, r.z), poly):
+        var rq := Vector2(r.x, r.z)
+        if Geometry2D.is_point_in_polygon(rq, poly) and not Geometry2D.is_point_in_polygon(rq, garage):
             best = t_roof
     var a2 := Vector2(from.x, from.z)
     var b2 := Vector2(from.x + dir.x * t_ground, from.z + dir.z * t_ground)
@@ -877,6 +925,8 @@ func _ray_hit_house(from: Vector3, dir: Vector3, t_ground: float, h: House) -> f
             continue
         var tw := t_ground * (hit as Vector2 - a2).dot(flat) / flat_len2
         var y := from.y + dir.y * tw
+        if Geometry2D.is_point_in_polygon(hit as Vector2, garage):
+            continue   # ця частина стіни вирізана гаражем
         if y >= -0.01 and y <= top + 0.01 and tw < best:
             best = tw
     return best
@@ -975,7 +1025,7 @@ func _process(delta: float) -> void:
     _watch_fps(delta)
     _keyboard_camera(delta)
     if main.follow_robot:
-        var rp := Vector3(robot.pos.x, 0, robot.pos.y)
+        var rp := Vector3(robot.draw_pos().x, 0, robot.draw_pos().y)
         target = target.lerp(rp, minf(1.0, 6.0 * delta))
         if distance > 420.0:
             distance = lerpf(distance, 420.0, minf(1.0, 4.0 * delta))
@@ -1021,8 +1071,9 @@ func _flat_angle(v: Vector2) -> float:
 
 
 func _update_robot() -> void:
-    _robot_node.position = Vector3(robot.pos.x, 0, robot.pos.y)
-    _robot_node.rotation = Vector3(0, -robot.heading, 0)
+    var dp := robot.draw_pos()
+    _robot_node.position = Vector3(dp.x, 0, dp.y)
+    _robot_node.rotation = Vector3(0, -robot.draw_heading(), 0)
     if not is_equal_approx(_robot_scale, robot.body_size):
         _robot_scale = robot.body_size
         var s := robot.body_size
@@ -1161,7 +1212,7 @@ func _update_fx() -> void:
     var driving := robot.state in [Robot.State.DRIVING, Robot.State.WAITING]
     _goal_marker.visible = driving and not robot.path.is_empty()
     if _goal_marker.visible:
-        var pts: Array[Vector3] = [Vector3(robot.pos.x, 1.7, robot.pos.y)]
+        var pts: Array[Vector3] = [Vector3(robot.draw_pos().x, 1.7, robot.draw_pos().y)]
         for c in robot.path:
             var p := map.cell_center(c)
             pts.append(Vector3(p.x, 1.7, p.y))

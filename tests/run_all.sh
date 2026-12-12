@@ -22,7 +22,7 @@ run() {
 }
 
 echo "== регресійні тести"
-for t in test_blocked_return test_energy test_pause test_model_change test_preview test_urgent test_restart test_garage_cfg test_jam_door; do
+for t in test_blocked_return test_energy test_pause test_model_change test_preview test_urgent test_restart test_garage_cfg test_jam_door test_dock; do
   run "$t" timeout 600 "$G" --headless --path . -s "tests/$t.gd"
 done
 tmp="$(mktemp -d)"

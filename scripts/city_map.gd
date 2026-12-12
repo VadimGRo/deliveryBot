@@ -34,6 +34,9 @@ var _road_lines: Array = []     # [ранг, PackedVector2Array]
 var _labels: Array = []
 var _other_buildings: Array[PackedVector2Array] = []
 var _base_polygon := PackedVector2Array()
+var base_dock := Vector2.ZERO        # місце в гаражі бази, куди робот заїжджає між рейсами (лише показ)
+var base_dir := Vector2.UP           # напрямок від дверей бази вглиб гаража
+const GARAGE_SIZE := Vector2(26, 24) # гараж: глибина × ширина (пікселі карти), в'їзд — з боку дверей
 var _green: Array[PackedVector2Array] = []
 var _water: Array[PackedVector2Array] = []
 
@@ -121,6 +124,10 @@ func _parse_city(data: Dictionary) -> String:
         return "двері бази не на дорозі"
 
     _load_buildings(data["buildings"])
+    var inner := _find_dock()
+    var door := cell_center(base_cell)
+    base_dir = (inner - door).normalized() if inner.distance_to(door) > 0.5 else Vector2.UP
+    base_dock = door + base_dir * (CELL * 0.5 + GARAGE_SIZE.x * 0.5 - 2.0)
     _load_traffic_lights(data.get("lights", []))
     _static.queue_redraw()
     return ""
@@ -184,6 +191,47 @@ func _load_buildings(buildings: Array) -> void:
         house.color = KIND_COLORS.get(house.kind, DEFAULT_HOUSE_COLOR)
         houses.append(house)
         _index_for_pick(house)
+
+
+## Кути гаража бази: [перед-ліво, перед-право, зад-право, зад-ліво] (перед — край дороги біля дверей).
+func garage_corners() -> PackedVector2Array:
+    var front := cell_center(base_cell) + base_dir * (CELL * 0.5 - 2.0)
+    var side := base_dir.orthogonal() * GARAGE_SIZE.y * 0.5
+    var back := base_dir * GARAGE_SIZE.x
+    return PackedVector2Array([front - side, front + side, front + side + back, front - side + back])
+
+
+## Точка всередині будівлі бази поблизу дверей, де робот поміщається (≈ 7 px до стін).
+## Немає контуру бази — робот лишається на клітинці дверей, як раніше.
+func _find_dock() -> Vector2:
+    var door := cell_center(base_cell)
+    if _base_polygon.size() < 3:
+        return door
+    var lo := _base_polygon[0]
+    var hi := _base_polygon[0]
+    for p in _base_polygon:
+        lo = lo.min(p)
+        hi = hi.max(p)
+    var best := door
+    var best_score := -INF
+    var y := lo.y
+    while y <= hi.y:
+        var x := lo.x
+        while x <= hi.x:
+            var q := Vector2(x, y)
+            if Geometry2D.is_point_in_polygon(q, _base_polygon):
+                var edge := INF
+                for i in _base_polygon.size():
+                    var a := _base_polygon[i]
+                    var b := _base_polygon[(i + 1) % _base_polygon.size()]
+                    edge = minf(edge, q.distance_to(Geometry2D.get_closest_point_to_segment(q, a, b)))
+                var score := minf(edge, 7.0) * 3.0 - q.distance_to(door) * 0.1
+                if score > best_score:
+                    best_score = score
+                    best = q
+            x += 1.0
+        y += 1.0
+    return best
 
 
 func _load_traffic_lights(light_positions: Array) -> void:
@@ -572,7 +620,12 @@ func _draw_static() -> void:
     _static.draw_set_transform(Vector2.ZERO)
 
     # позначка бази
+    # над будівлею: між рейсами робот стоїть усередині бази і не закриває напис
     var bc := _poly_center(_base_polygon) if _base_polygon.size() >= 3 else cell_center(base_cell)
+    var top := bc.y
+    for v in _base_polygon:
+        top = minf(top, v.y)
+    bc.y = top - 8.0
     _static.draw_string_outline(_font, bc + Vector2(-40, 4), "БАЗА", HORIZONTAL_ALIGNMENT_CENTER, 80, 13, 4, Color("#123047"))
     _static.draw_string(_font, bc + Vector2(-40, 4), "БАЗА", HORIZONTAL_ALIGNMENT_CENTER, 80, 13, Color.WHITE)
 
@@ -606,7 +659,12 @@ func _poly_center(p: PackedVector2Array) -> Vector2:
 
 func _draw() -> void:
     # зарядна станція біля бази
-    var bc := cell_center(base_cell)
+    # гараж бази: робот заїжджає сюди між рейсами й заряджається
+    var g := garage_corners()
+    draw_colored_polygon(g, Color("#23384a"))
+    draw_polyline(PackedVector2Array([g[0], g[3], g[2], g[1]]), Color("#9fd3f0"), 2.0, true)
+    draw_line(g[0], g[1], Color("#7fe3ff", 0.6), 1.0)
+    var bc := base_dock
     draw_circle(bc, 7, Color("#2d6a8f"))
     draw_circle(bc, 7, Color("#9fd3f0"), false, 1.5, true)
 
