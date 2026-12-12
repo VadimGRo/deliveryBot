@@ -47,6 +47,18 @@ if [ -n "${DISPLAY:-}" ] || command -v xvfb-run >/dev/null; then
     run "layout $res" env SHOT="$shots/layout_$res" bash -c "$(declare -f win); G='$G'; win $res -s tests/shot_layout.gd"
   done
   run jury_scenario env SHOT="$shots/jury" bash -c "$(declare -f win); G='$G'; win 1600x900 -s tests/jury_scenario.gd"
+  for res in 1600x900 1280x720; do
+    run "3D $res" env SHOT="$shots/view3d_$res.png" bash -c "$(declare -f win); G='$G'; win $res -s tests/test_view3d.gd"
+  done
+  # той самий автотест у 3D-вигляді: результат рейсу має збігтися з 2D до цифри
+  line2d="$(timeout 600 "$G" --headless --fixed-fps 60 --path . -- --autotest --seed=7 2>&1 | grep 'AUTOTEST done')"
+  line3d="$(win 1600x900 --fixed-fps 60 -- --autotest --seed=7 --view=3d 2>&1 | grep 'AUTOTEST done')"
+  if [ -n "$line2d" ] && [ "$line2d" = "$line3d" ]; then
+    echo "  3D не впливає на симуляцію: $line3d"
+  else
+    printf '  !! автотест у 3D відрізняється\n  2D: %s\n  3D: %s\n' "$line2d" "$line3d"
+    fail=1
+  fi
   echo "  знімки: $shots"
 else
   echo "  (віконні тести пропущено: потрібен дисплей або xvfb-run)"

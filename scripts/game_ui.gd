@@ -64,6 +64,7 @@ const DEMO_ORDERS := [
 ]
 
 const PANEL_X := 1145.0
+var _view_btn: Button = null
 const ACCENT := Color("#4cc9f0")
 
 
@@ -105,6 +106,7 @@ func show_welcome() -> void:
   [color=#ffe066]ПКМ[/color] по дорозі — перекрити її й подивитися, як робот об'їде
   [color=#ffe066]P[/color] — пауза,  [color=#ffe066]1–4[/color] — швидкість,  [color=#ffe066]H[/color] — ця довідка
   [color=#ffe066]Колесо[/color] — масштаб,  [color=#ffe066]СКМ / WASD[/color] — рух карти,  [color=#ffe066]F[/color] — стежити за роботом
+  [color=#ffe066]V[/color] — 3D / 2D,  у 3D: [color=#ffe066]ПКМ + рух миші[/color] або [color=#ffe066]Q / E[/color] — обертати,  [color=#ffe066]Home[/color] — усе місто
 
 [color=#8a93a6]Вулиці й будинки — справжні (© OpenStreetMap contributors), номери будинків — умовні.[/color]""", "Почати")
 
@@ -391,6 +393,14 @@ func _build_simulation_bar(theme: Theme) -> void:
     _restart_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
     _restart_btn.tooltip_text = "Почати сесію заново (гроші й гараж збережуться). Під час рейсу недоступно."
     _button(city_row, "Довідка (H)", show_welcome).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _view_btn = _button(city_row, "2D (V)", func() -> void: main.toggle_view())
+    _view_btn.tooltip_text = "Перемкнути вигляд міста: 3D або плоска 2D-карта (клавіша V)"
+
+
+## Main повідомляє, який вигляд увімкнено: кнопка пропонує інший.
+func view_changed(is_3d: bool) -> void:
+    if _view_btn != null:
+        _view_btn.text = "2D (V)" if is_3d else "3D (V)"
 
 
 func _build_house_picker(theme: Theme) -> void:

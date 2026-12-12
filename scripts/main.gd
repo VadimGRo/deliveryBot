@@ -12,12 +12,15 @@ const MAX_STEPS_PER_FRAME := 480
 static var city_seed := 7
 static var welcome_shown := false
 static var garage_loaded := false
+static var view_choice := ""   # "2d" / "3d" — вибір гравця переживає перезапуск сцени
 
 var map: CityMap
 var traffic: Traffic
 var robot: Robot
 var ui: GameUI
 var cam: Camera2D
+var view3d: View3D = null      # 3D-вигляд (створюється, коли вперше потрібен)
+var view_3d := false
 var follow_robot := false
 var _drag := false
 
@@ -94,6 +97,8 @@ func _ready() -> void:
     add_child(ui)
     ui.setup(self)
 
+    _apply_initial_view(args)
+
     GameLog.add("Карта: %s — %d адрес. Клікни на будинок (Ctrl+клік — кілька), обери товар і завантаж робота." % [map.city_name, map.houses.size()])
     if Garage.last_error != "":
         ui.show_error(Garage.last_error)
@@ -101,6 +106,45 @@ func _ready() -> void:
     if (not welcome_shown and not is_auto_mode()) or args.has("--welcome"):
         welcome_shown = true
         ui.show_welcome()
+
+
+## Який вигляд показати на старті. Гравцю — 3D; тестам і автозапускам — 2D (як раніше),
+## якщо не попросили --view=3d. Без вікна (headless) 3D не будуємо: його нема кому показати.
+func _apply_initial_view(args: PackedStringArray) -> void:
+    var want := view_choice
+    for a in args:
+        if a.begins_with("--view="):
+            want = a.substr(7)
+    if want == "":
+        var test_harness: bool = get_tree().get_script() != null
+        want = "2d" if is_auto_mode() or test_harness else "3d"
+    if want == "3d" and DisplayServer.get_name() == "headless":
+        want = "2d"
+    if want == "3d":
+        set_view_3d(true)
+    ui.view_changed(view_3d)
+
+
+## Перемкнути 2D / 3D. Симуляція не зупиняється і не змінюється — міняється лише те, як її показано.
+func set_view_3d(on: bool) -> void:
+    if on and view3d == null:
+        var t0 := Time.get_ticks_msec()
+        view3d = View3D.new()
+        add_child(view3d)
+        view3d.setup(self)
+        print("VIEW3D built in %d ms" % (Time.get_ticks_msec() - t0))
+    view_3d = on
+    view_choice = "3d" if on else "2d"
+    map.visible = not on
+    map.clear_hover()
+    if view3d != null:
+        view3d.set_active(on)
+    if ui != null:
+        ui.view_changed(on)
+
+
+func toggle_view() -> void:
+    set_view_3d(not view_3d)
 
 
 ## Карта не завантажилась: зрозуміле повідомлення замість падіння.
@@ -144,6 +188,8 @@ func new_city() -> void:
 ## Показати клітинку карти крупним планом (кнопка «Показати перешкоду»).
 func focus_cell(c: Vector2i) -> void:
     follow_robot = false
+    if view_3d:
+        view3d.focus(c)
     cam.zoom = Vector2(2.5, 2.5)
     cam.position = map.position + map.cell_center(c)
     _clamp_camera()
@@ -154,6 +200,12 @@ func focus_cell(c: Vector2i) -> void:
 func _unhandled_input(event: InputEvent) -> void:
     if map_error != "":
         return
+    if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_V and not modal_open:
+        toggle_view()
+        get_viewport().set_input_as_handled()
+        return
+    if view_3d and not event is InputEventKey:
+        return   # мишею в 3D керує View3D
     if event is InputEventMouseButton:
         var on_map := MAP_SCREEN.has_point(event.position)
         if event.pressed and on_map and event.button_index == MOUSE_BUTTON_WHEEL_UP:
@@ -190,6 +242,8 @@ func _clamp_camera() -> void:
 
 
 func _update_camera(real_delta: float) -> void:
+    if view_3d:
+        return   # камерою 3D керує View3D
     var move := Vector2.ZERO
     if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP):
         move.y -= 1

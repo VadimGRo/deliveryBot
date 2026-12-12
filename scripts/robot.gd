@@ -995,6 +995,33 @@ func _finish_trip() -> void:
 
 # малювання
 
+## Для 2D і 3D-вигляду: двері, які ще треба відвідати, у порядку об'їзду (на базі — з плану).
+func stop_order() -> Array[Vector2i]:
+    var order: Array[Vector2i] = []
+    if is_home():
+        if not preview.is_empty():
+            order.assign(preview["doors"])
+    else:
+        if not going_home and state != State.PLANNING:
+            order.append(goal_door)
+        order.append_array(stops)
+    return order
+
+
+## Для 3D-вигляду: двері термінових адрес.
+func urgent_doors() -> Dictionary:
+    return _urgent_doors()
+
+
+## Для 3D-вигляду: що зараз бачить сенсор. kind: 0 — нічого, 1 — перешкода, 2 — червоне світло.
+func sensor() -> Dictionary:
+    return {"cell": _sensor_cell, "kind": _sensor_kind}
+
+
+func anim_time() -> float:
+    return _anim_t
+
+
 func _draw() -> void:
     # попередній план рейсу (на базі)
     if is_home() and not preview.is_empty():
@@ -1012,14 +1039,7 @@ func _draw() -> void:
         draw_circle(map.cell_center(goal), 4, Color(0.25, 0.9, 1.0))
 
     # номери зупинок у порядку об'їзду
-    var order: Array[Vector2i] = []
-    if is_home():
-        if not preview.is_empty():
-            order.assign(preview["doors"])
-    else:
-        if not going_home and state != State.PLANNING:
-            order.append(goal_door)
-        order.append_array(stops)
+    var order := stop_order()
     var urgent := _urgent_doors()
     for i in order.size():
         var c := map.cell_center(order[i])
