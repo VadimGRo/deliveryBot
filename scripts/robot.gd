@@ -1083,14 +1083,16 @@ func _draw() -> void:
     elif state == State.CHARGING:
         body = Color("#9fd3f0")
     draw_set_transform(pos, heading, Vector2(body_size, body_size))
-    draw_rect(Rect2(-12, -15, 9, 5), Color("#1e222a"))
-    draw_rect(Rect2(3, -15, 9, 5), Color("#1e222a"))
-    draw_rect(Rect2(-12, 10, 9, 5), Color("#1e222a"))
-    draw_rect(Rect2(3, 10, 9, 5), Color("#1e222a"))
+    # шість коліс, білий корпус з помаранчевою кришкою, темна панель з «очима» спереду
+    for wx in [-13, -4, 5]:
+        draw_rect(Rect2(wx, -15, 7, 5), Color("#1e222a"))
+        draw_rect(Rect2(wx, 10, 7, 5), Color("#1e222a"))
     draw_rect(Rect2(-15, -11, 30, 22), body)
-    draw_rect(Rect2(-15, -11, 30, 22), Color("#2d6a8f"), false, 2.0)
-    draw_circle(Vector2(10, -5), 3, Color("#2d6a8f"))
-    draw_circle(Vector2(10, 5), 3, Color("#2d6a8f"))
+    draw_rect(Rect2(-14, -10, 23, 20), Color("#ff6a13"))
+    draw_rect(Rect2(-15, -11, 30, 22), Color("#2b2f35"), false, 2.0)
+    draw_rect(Rect2(11, -8, 3, 16), Color("#0b0e14"))
+    draw_circle(Vector2(12.5, -4), 1.6, Color("#bfe8ff"))
+    draw_circle(Vector2(12.5, 4), 1.6, Color("#bfe8ff"))
     # відсіки з вантажем
     var p := pending()
     for i in mini(p.size(), 6):

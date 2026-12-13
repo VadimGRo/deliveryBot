@@ -685,46 +685,113 @@ func _build_dynamic() -> void:
 
 
 func _build_robot() -> void:
+    # Робот-доставник: білий корпус, помаранчева кришка, темне шасі, шість коліс,
+    # панель з «очима» спереду і напис «ПРОМАВТОМАТИКА» на боках. Перед — це +X.
     _robot_node = Node3D.new()
     add_child(_robot_node)
+    var orange := _mat(Color("#ff6a13"))
+    var dark := _mat(Color("#2b2f35"))
+    var glass := _mat(Color("#0b0e14"))
+    # шасі
+    var skirt := _mesh_instance(_box(Vector3(27, 5, 18.6)), dark, _robot_node)
+    skirt.position = Vector3(0, 7.5, 0)
+    # корпус (колір залежить від моделі та стану, див. _update_robot)
     _robot_body_mat = StandardMaterial3D.new()
-    _robot_body_mat.roughness = 0.45
-    _robot_body_mat.metallic = 0.1
-    _robot_body = _mesh_instance(_box(Vector3(30, 12, 22)), _robot_body_mat, _robot_node)
-    _robot_body.position = Vector3(0, 10, 0)
-    var lid := _mesh_instance(_box(Vector3(26, 1.5, 18)), _mat(Color("#2d6a8f")), _robot_node)
-    lid.position = Vector3(-1, 16.6, 0)
-    var bumper := _mesh_instance(_box(Vector3(2, 4, 20)), _mat(Color("#2d6a8f")), _robot_node)
-    bumper.position = Vector3(15.5, 7, 0)
-    var safety_yellow := _mat(Color("#ffd16a"), 0.45)
+    _robot_body_mat.roughness = 0.35
+    _robot_body_mat.metallic = 0.05
+    _robot_body = _mesh_instance(_box(Vector3(28, 11, 20)), _robot_body_mat, _robot_node)
+    _robot_body.position = Vector3(0, 15, 0)
+    # помаранчева кришка відсіку і темний шов під нею
+    var seam := _mesh_instance(_box(Vector3(26, 0.4, 18.4)), dark, _robot_node, false)
+    seam.position = Vector3(0, 20.6, 0)
+    var lid := _mesh_instance(_box(Vector3(27.6, 3, 19.6)), orange, _robot_node)
+    lid.position = Vector3(0, 22.3, 0)
+    # лідар на кришці
+    var lidar := CylinderMesh.new()
+    lidar.top_radius = 1.6
+    lidar.bottom_radius = 1.9
+    lidar.height = 1.6
+    lidar.radial_segments = 16
+    var ld := _mesh_instance(lidar, dark, _robot_node)
+    ld.position = Vector3(10.5, 24.6, 0)
+    # передня панель з «очима» і смуга фар
+    var visor := _mesh_instance(_box(Vector3(0.8, 5.2, 15)), glass, _robot_node, false)
+    visor.position = Vector3(14.2, 16.2, 0)
+    for z in [-3.6, 3.6]:
+        var eye := _mesh_instance(_box(Vector3(0.6, 2.2, 3.2)), _mat(Color("#bfe8ff"), 3.0), _robot_node, false)
+        eye.position = Vector3(14.7, 16.4, z)
+    var headlight := _mesh_instance(_box(Vector3(0.4, 0.8, 11)), _mat(Color("#fff6d0"), 2.0), _robot_node, false)
+    headlight.position = Vector3(14.3, 11.4, 0)
+    # задні стопи й бампер
+    for z in [-5.5, 5.5]:
+        var tail := _mesh_instance(_box(Vector3(0.4, 1.2, 3.6)), _mat(Color("#ff3030"), 2.0), _robot_node, false)
+        tail.position = Vector3(-14.2, 18.4, z)
+    var bumper := _mesh_instance(_box(Vector3(1.4, 2.4, 18)), orange, _robot_node)
+    bumper.position = Vector3(-14.3, 8.6, 0)
+    # бокові помаранчеві смуги й напис
     for side in [-1.0, 1.0]:
-        var stripe := _mesh_instance(_box(Vector3(23, 1, 2)), safety_yellow, _robot_node, false)
-        stripe.position = Vector3(-1, 17.65, side * 8.2)
-    for z in [-6.0, 6.0]:
-        var eye := _mesh_instance(_box(Vector3(1, 2.4, 4)), _mat(Color("#7fe3ff"), 3.0), _robot_node, false)
-        eye.position = Vector3(16.6, 11.5, z)
+        var stripe := _mesh_instance(_box(Vector3(25, 1.6, 0.4)), orange, _robot_node, false)
+        stripe.position = Vector3(-0.5, 11.8, side * 10.05)
+        var badge := _mesh_instance(_box(Vector3(3.8, 3.8, 0.3)), orange, _robot_node, false)
+        badge.position = Vector3(-10.4, 16.2, side * 10.1)
+        var logo := Label3D.new()
+        logo.text = "ПРОМАВТОМАТИКА"
+        logo.font_size = 64
+        logo.outline_size = 0
+        logo.pixel_size = 0.029
+        logo.modulate = Color("#23272e")
+        logo.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+        logo.double_sided = false
+        logo.position = Vector3(-8.0, 16.2, side * 10.26)
+        if side < 0.0:
+            logo.position.x = 8.0
+            logo.rotation = Vector3(0, PI, 0)
+        _robot_node.add_child(logo)
+    # шість коліс з помаранчевими ковпачками
     var wheel := CylinderMesh.new()
     wheel.top_radius = 3.6
     wheel.bottom_radius = 3.6
-    wheel.height = 3.0
-    wheel.radial_segments = 12
+    wheel.height = 2.6
+    wheel.radial_segments = 14
+    var hub := CylinderMesh.new()
+    hub.top_radius = 1.8
+    hub.bottom_radius = 1.8
+    hub.height = 2.7
+    hub.radial_segments = 12
+    var cap := CylinderMesh.new()
+    cap.top_radius = 0.8
+    cap.bottom_radius = 0.8
+    cap.height = 2.8
+    cap.radial_segments = 10
     for x in [-10.0, 0.0, 10.0]:
-        for z in [-12.0, 12.0]:
-            var w := _mesh_instance(wheel, _mat(Color("#1e222a")), _robot_node)
+        for z in [-10.6, 10.6]:
+            var w := _mesh_instance(wheel, _mat(Color("#1a1a1c")), _robot_node)
             w.position = Vector3(x, 3.6, z)
             w.rotation = Vector3(PI * 0.5, 0, 0)
+            var h := _mesh_instance(hub, _mat(Color("#8c949e")), _robot_node, false)
+            h.position = w.position
+            h.rotation = w.rotation
+            var c := _mesh_instance(cap, orange, _robot_node, false)
+            c.position = w.position
+            c.rotation = w.rotation
     # антена з прапорцем — щоб робота було видно між будинками
     var mast := CylinderMesh.new()
-    mast.top_radius = 0.35
-    mast.bottom_radius = 0.35
+    mast.top_radius = 0.3
+    mast.bottom_radius = 0.4
     mast.height = 18.0
-    var m := _mesh_instance(mast, _mat(Color("#d0d4da")), _robot_node)
-    m.position = Vector3(-11, 26, -7)
+    var m := _mesh_instance(mast, dark, _robot_node)
+    m.position = Vector3(-11.5, 32.8, -7.5)
+    var tip := SphereMesh.new()
+    tip.radius = 0.7
+    tip.height = 1.4
+    var t := _mesh_instance(tip, _mat(Color("#ff3030"), 2.0), _robot_node, false)
+    t.position = Vector3(-11.5, 42.2, -7.5)
     var flag := _mesh_instance(_box(Vector3(6, 3.6, 0.4)), _mat(Color("#ff7b29"), 1.2), _robot_node)
-    flag.position = Vector3(-8, 33, -7)
+    flag.position = Vector3(-14.5, 39.6, -7.5)
+    # вантаж на кришці: скільки посилок ще в роботі
     for i in 6:
         var cube := _mesh_instance(_box(Vector3(5, 4, 5)), _mat(Color.WHITE), _robot_node)
-        cube.position = Vector3(-8 + (i % 3) * 7, 19.5, -4 + int(i / 3.0) * 8)
+        cube.position = Vector3(-8 + (i % 3) * 7, 25.8, -4 + int(i / 3.0) * 8)
         _robot_cargo.append(cube)
 
 
