@@ -55,6 +55,22 @@ var _pick_mode := 0
 var _garage_err_version := 0
 var _cargo_sig := ""
 var _last_ticks := 0
+# зручніший інтерфейс: картка стану, кроки, закріплена кнопка старту, підказки
+var _theme: Theme
+var _footer: VBoxContainer
+var _state_dot: Label
+var _weight_bar: ProgressBar
+var _weight_text: Label
+var _slots_bar: ProgressBar
+var _slots_text: Label
+var _step_badges: Array[Label] = []
+var _step_titles: Array[Label] = []
+var _toast: PanelContainer
+var _hover_product: Dictionary = {}
+var _cargo_title: Label
+var _prep_box: VBoxContainer
+var _home_only: Array[Control] = []
+var _step_hints: Array[Label] = []
 
 ## Деморейс для журі: три адреси на різних вулицях (одна термінова), легкі товари для будь-якої моделі.
 const DEMO_ORDERS := [
@@ -66,6 +82,11 @@ const DEMO_ORDERS := [
 const PANEL_X := 1145.0
 var _view_btn: Button = null
 const ACCENT := Color("#4cc9f0")
+const BRAND := Color("#ff6a13")         # помаранчевий, як у робота
+const OK_GREEN := Color("#5fd38d")
+const PANEL_BG := Color("#1b1f27")
+const CARD_BG := Color("#252a34")
+const MUTED := Color("#8a93a6")
 
 
 func setup(m: Node) -> void:
@@ -114,17 +135,22 @@ func show_welcome() -> void:
 # побудова
 
 func _build() -> void:
-    var theme := Theme.new()
-    theme.default_font_size = 14
+    var theme := _make_theme()
+    _theme = theme
 
     var content := _build_dispatch_panel(theme)
     _build_robot_status(content)
     _build_route_alert(content)
-    _build_address_picker(content)
-    _build_product_picker(content)
+    # кроки 1–2 потрібні лише на базі; під час рейсу ховаємо їх, щоб було видно вантаж
+    _prep_box = VBoxContainer.new()
+    _prep_box.add_theme_constant_override("separation", 6)
+    content.add_child(_prep_box)
+    _build_address_picker(_prep_box)
+    _build_product_picker(_prep_box)
     _build_cargo_controls(content)
     _build_reference_sections(content)
     _build_simulation_bar(theme)
+    _build_toast(theme)
     _build_modal(theme)
     _build_garage(theme)
     _update_product_info()
@@ -132,50 +158,80 @@ func _build() -> void:
 
 
 func _build_dispatch_panel(theme: Theme) -> VBoxContainer:
+    # Панель: заголовок і стан угорі, кроки 1–2–3 прокручуються, кнопка старту завжди видна внизу.
     var panel := PanelContainer.new()
     panel.theme = theme
     panel.position = Vector2(PANEL_X, 10)
     panel.custom_minimum_size = Vector2(1600 - PANEL_X - 10, 880)
-    panel.add_theme_stylebox_override("panel", _box(Color("#1e222a"), 12))
+    panel.size = panel.custom_minimum_size
+    panel.add_theme_stylebox_override("panel", _box(PANEL_BG, 12, 12))
     panel.clip_contents = true
     add_child(panel)
 
+    var root := VBoxContainer.new()
+    root.add_theme_constant_override("separation", 8)
+    panel.add_child(root)
+
+    var header := HBoxContainer.new()
+    root.add_child(header)
+    var title := _label(header, "РОБОТ-КУР'ЄР", 22)
+    title.add_theme_color_override("font_color", BRAND)
+    title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _money_label = _label(header, "", 16)
+    _money_label.add_theme_color_override("font_color", Color("#ffe066"))
+    _money_label.tooltip_text = "Гаманець: гроші за доставки"
+    _money_label.mouse_filter = Control.MOUSE_FILTER_PASS
+    var garage_button := _button(header, "Гараж  G", open_garage)
+    garage_button.tooltip_text = "Купити кращого робота або покращити поточного (клавіша G)"
+
+    var status := PanelContainer.new()
+    status.add_theme_stylebox_override("panel", _box(CARD_BG, 10, 10))
+    root.add_child(status)
+    var status_box := VBoxContainer.new()
+    status_box.add_theme_constant_override("separation", 6)
+    status.add_child(status_box)
+    status.set_meta("box", status_box)
+    panel.set_meta("status", status_box)
+
     var scroll := ScrollContainer.new()
     scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-    panel.add_child(scroll)
+    scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+    root.add_child(scroll)
 
     var content := VBoxContainer.new()
     content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    content.add_theme_constant_override("separation", 4)
+    content.add_theme_constant_override("separation", 6)
+    content.set_meta("status", status_box)
     scroll.add_child(content)
 
-    var title := _label(content, "РОБОТ-КУР'ЄР", 22)
-    title.add_theme_color_override("font_color", ACCENT)
+    _footer = VBoxContainer.new()
+    _footer.add_theme_constant_override("separation", 6)
+    root.add_child(_footer)
     return content
 
 
 func _build_robot_status(content: VBoxContainer) -> void:
-    _section(content, "Стан робота")
-    _state_label = _label(content, "")
+    var box: VBoxContainer = content.get_meta("status")
+    var state_row := HBoxContainer.new()
+    state_row.add_theme_constant_override("separation", 8)
+    box.add_child(state_row)
+    _state_dot = _label(state_row, "●", 18)
+    _state_label = _label(state_row, "", 15)
     _state_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-    var battery_row := HBoxContainer.new()
-    content.add_child(battery_row)
-    _label(battery_row, "Заряд")
-    _battery_bar = ProgressBar.new()
-    _battery_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    _battery_bar.custom_minimum_size.y = 20
-    _battery_bar.add_theme_stylebox_override("background", _box(Color("#2b303a"), 0, 4))
-    _battery_bar.add_theme_stylebox_override("fill", _box(Color("#2a9d8f"), 0, 4))
-    battery_row.add_child(_battery_bar)
-    _load_label = _label(content, "")
-    var garage_row := HBoxContainer.new()
-    content.add_child(garage_row)
-    _model_label = _label(garage_row, "", 13)
-    _model_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    _money_label = _label(garage_row, "", 14)
-    _money_label.add_theme_color_override("font_color", Color("#ffe066"))
-    var garage_button := _button(garage_row, "Гараж (G)", open_garage)
-    garage_button.tooltip_text = "Купити кращого робота або покращити поточного"
+    _state_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+
+    _battery_bar = _meter(box, "Заряд", Color("#2a9d8f"), 20)
+    _battery_bar.show_percentage = true
+    var weight := _meter_with_text(box, "Вага", Color("#4cc9f0"))
+    _weight_bar = weight[0]
+    _weight_text = weight[1]
+    var slots := _meter_with_text(box, "Відсіки", Color("#b39ddb"))
+    _slots_bar = slots[0]
+    _slots_text = slots[1]
+    _load_label = _label(box, "", 1)
+    _load_label.visible = false
+    _model_label = _label(box, "", 13)
+    _model_label.add_theme_color_override("font_color", MUTED)
 
 
 func _build_route_alert(content: VBoxContainer) -> void:
@@ -208,28 +264,34 @@ func _build_route_alert(content: VBoxContainer) -> void:
 
 
 func _build_address_picker(content: VBoxContainer) -> void:
-    _section(content, "1. Адреси доставки (можна кілька)")
-    _addr_label = _label(content, "", 13)
+    _step(content, 1, "Оберіть адреси", "Клік по будинку на карті. Ctrl + клік — кілька адрес")
+    _addr_label = _label(content, "", 14)
     _addr_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-    _addr_label.custom_minimum_size.y = 36
+    _addr_label.custom_minimum_size.y = 40
     var address_row := HBoxContainer.new()
     content.add_child(address_row)
-    _button(address_row, "Випадкова", func() -> void:
-        select_house(map.houses[randi() % map.houses.size()])).size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    _button(address_row, "+3 випадкові", func() -> void:
+    var random_btn := _button(address_row, "Випадкова", func() -> void:
+        select_house(map.houses[randi() % map.houses.size()]))
+    random_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    random_btn.tooltip_text = "Обрати одну випадкову адресу"
+    var plus_btn := _button(address_row, "+3 випадкові", func() -> void:
         for i in 3:
             var house := map.houses[randi() % map.houses.size()]
             if not selected_houses.has(house):
-                toggle_house(house)).size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    _button(address_row, "Скинути", func() -> void: select_house(null)).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+                toggle_house(house))
+    plus_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    plus_btn.tooltip_text = "Додати до вибору ще три випадкові адреси"
+    var reset_btn := _button(address_row, "Скинути", func() -> void: select_house(null))
+    reset_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    reset_btn.tooltip_text = "Зняти вибір адрес (Esc)"
 
 
 func _build_product_picker(content: VBoxContainer) -> void:
-    _section(content, "2. Товар")
+    _step(content, 2, "Оберіть товар", "Наведіть на товар, щоб побачити вагу й вимоги")
     var grid := GridContainer.new()
     grid.columns = 3
     grid.add_theme_constant_override("h_separation", 6)
-    grid.add_theme_constant_override("v_separation", 4)
+    grid.add_theme_constant_override("v_separation", 6)
     content.add_child(grid)
     for product in Catalog.products:
         var button := Button.new()
@@ -242,78 +304,105 @@ func _build_product_picker(content: VBoxContainer) -> void:
         button.focus_mode = Control.FOCUS_NONE
         button.alignment = HORIZONTAL_ALIGNMENT_LEFT
         button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+        button.custom_minimum_size.y = 30
         button.icon = _swatch(product["color"])
         button.toggled.connect(func(selected: bool) -> void:
             if selected:
                 selected_product = product
                 _update_product_info())
+        button.mouse_entered.connect(func() -> void:
+            _hover_product = product
+            _update_product_info())
+        button.mouse_exited.connect(func() -> void:
+            if _hover_product == product:
+                _hover_product = {}
+                _update_product_info())
         button.set_meta("product", product)
         grid.add_child(button)
         _product_buttons.append(button)
-    _product_info = _label(content, "", 12)
+    # перший товар обрано одразу — менше кліків до першого рейсу
+    if not _product_buttons.is_empty():
+        _product_buttons[0].button_pressed = true
+    var info_card := PanelContainer.new()
+    info_card.add_theme_stylebox_override("panel", _box(CARD_BG, 8, 8))
+    content.add_child(info_card)
+    _product_info = _label(info_card, "", 13)
     _product_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-    _product_info.custom_minimum_size.y = 32
-    _product_info.modulate = Color(1, 1, 1, 0.8)
+    _product_info.custom_minimum_size.y = 36
 
     var load_row := HBoxContainer.new()
+    load_row.add_theme_constant_override("separation", 10)
     content.add_child(load_row)
     _load_btn = _button(load_row, "Завантажити в робота  ↓", _on_load)
-    _load_btn.custom_minimum_size.y = 34
+    _load_btn.custom_minimum_size.y = 38
     _load_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _load_btn.add_theme_font_size_override("font_size", 15)
+    _style_button(_load_btn, Color("#2f6fb0"))
+    _load_btn.tooltip_text = "Покласти обраний товар у робота для кожної обраної адреси (Shift + клік по будинку — одразу)"
     _urgent_cb = CheckBox.new()
     _urgent_cb.text = "Терміново"
     _urgent_cb.focus_mode = Control.FOCUS_NONE
-    _urgent_cb.tooltip_text = "Термінові замовлення робот везе першими"
+    _urgent_cb.tooltip_text = "Термінові адреси робот відвідує першими (+30% до оплати)"
     _urgent_cb.add_theme_color_override("font_color", Color("#ff8fab"))
+    _urgent_cb.add_theme_color_override("font_hover_color", Color("#ffb3c6"))
+    _urgent_cb.add_theme_color_override("font_pressed_color", Color("#ff8fab"))
     load_row.add_child(_urgent_cb)
 
 
 func _build_cargo_controls(content: VBoxContainer) -> void:
-    _section(content, "3. Вантаж робота")
+    _step(content, 3, "Перевірте вантаж і відправте", "Хрестик прибирає замовлення")
+    _cargo_title = _label(content, "", 13)
+    _cargo_title.add_theme_color_override("font_color", MUTED)
+    var cargo_card := PanelContainer.new()
+    cargo_card.add_theme_stylebox_override("panel", _box(CARD_BG, 6, 8))
+    content.add_child(cargo_card)
     var cargo_scroll := ScrollContainer.new()
-    cargo_scroll.custom_minimum_size.y = 76
+    cargo_scroll.custom_minimum_size.y = 130
     cargo_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-    content.add_child(cargo_scroll)
+    cargo_card.add_child(cargo_scroll)
     _cargo_list = VBoxContainer.new()
     _cargo_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _cargo_list.add_theme_constant_override("separation", 3)
     cargo_scroll.add_child(_cargo_list)
 
     var cargo_actions := HBoxContainer.new()
     content.add_child(cargo_actions)
-    _button(cargo_actions, "+5 випадкових (R)", func() -> void: add_random(5)).size_flags_horizontal = Control.SIZE_EXPAND_FILL
-    _button(cargo_actions, "Очистити", func() -> void: robot.clear_cargo()).size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _home_only.append(cargo_actions)
+    var random_btn := _button(cargo_actions, "+5 випадкових  R", func() -> void: add_random(5))
+    random_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    random_btn.tooltip_text = "Додати 5 випадкових замовлень на випадкові адреси"
+    var clear_btn := _button(cargo_actions, "Очистити", func() -> void: robot.clear_cargo())
+    clear_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    clear_btn.tooltip_text = "Вивантажити все з робота назад на склад"
     var demo_btn := _button(content, "Підготувати деморейс (3 замовлення для показу)", func() -> void:
         var error := prepare_demo()
         if error != "":
             _show_msg(error))
     demo_btn.tooltip_text = "Очистить вантаж і завантажить 3 замовлення на різні вулиці (одне термінове)"
+    _home_only.append(demo_btn)
 
-    _plan_label = _label(content, "", 12)
+    # закріплений низ панелі: план рейсу і головна кнопка завжди на виду
+    var sep := HSeparator.new()
+    _footer.add_child(sep)
+    _plan_label = _label(_footer, "", 13)
     _plan_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 
-    _start_btn = _button(content, "ВІДПРАВИТИ В РЕЙС  (Пробіл)", try_start)
-    _start_btn.custom_minimum_size.y = 46
-    _start_btn.add_theme_font_size_override("font_size", 17)
-    _start_btn.add_theme_stylebox_override("normal", _box(Color("#2a9d8f"), 6, 6))
-    _start_btn.add_theme_stylebox_override("hover", _box(Color("#34b3a4"), 6, 6))
-    _start_btn.add_theme_stylebox_override("pressed", _box(Color("#1f7a70"), 6, 6))
-    _start_btn.add_theme_stylebox_override("disabled", _box(Color("#3a3f4a"), 6, 6))
+    _start_btn = _button(_footer, "ВІДПРАВИТИ В РЕЙС  (Пробіл)", try_start)
+    _start_btn.custom_minimum_size.y = 50
+    _start_btn.add_theme_font_size_override("font_size", 18)
+    _style_button(_start_btn, BRAND)
 
-    _recall_btn = _button(content, "Відкликати на базу", func() -> void: robot.recall())
+    _recall_btn = _button(_footer, "Відкликати на базу", func() -> void: robot.recall())
+    _recall_btn.tooltip_text = "Робот повернеться на базу, недоставлені посилки повернуться на склад"
     _recall_btn.visible = false
-
-    _msg_label = _label(content, "")
-    _msg_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-    _msg_label.add_theme_color_override("font_color", Color("#ff6b6b"))
 
 
 func _build_reference_sections(content: VBoxContainer) -> void:
-    _section(content, "Статистика")
-    _stats_label = _label(content, "", 13)
-
-    _section(content, "Керування")
-    var help := _label(content, "ЛКМ — обрати адресу,  Ctrl+ЛКМ — кілька адрес\nShift+ЛКМ — одразу завантажити товар\nПКМ по дорозі — перекрити / відкрити\nКолесо — масштаб,  СКМ / WASD — рух карти,  F — стежити\nПробіл — старт,  R — 5 випадкових,  P — пауза,  1–4 — швидкість", 12)
-    help.modulate = Color(1, 1, 1, 0.65)
+    _stats_label = _label(null, "", 13)
+    _collapsible(content, "Статистика сесії", _stats_label, true)
+    var help := _label(null, "ЛКМ — обрати адресу,  Ctrl+ЛКМ — кілька адрес\nShift+ЛКМ — одразу завантажити товар\nПКМ по дорозі — перекрити / відкрити\nКолесо — масштаб,  СКМ / WASD — рух карти,  F — стежити\nПробіл — старт,  R — 5 випадкових,  P — пауза,  1–4 — швидкість\nG — гараж,  V — 3D / 2D,  H — довідка", 13)
+    help.add_theme_color_override("font_color", Color("#c4cad6"))
+    _collapsible(content, "Клавіші й миша", help, false)
 
 
 func _build_simulation_bar(theme: Theme) -> void:
@@ -447,8 +536,7 @@ func _build_modal(theme: Theme) -> void:
     _modal_btn = _button(brow, "OK", _on_modal_ok)
     _modal_btn.custom_minimum_size = Vector2(200, 42)
     _modal_btn.add_theme_font_size_override("font_size", 16)
-    _modal_btn.add_theme_stylebox_override("normal", _box(Color("#2a9d8f"), 6, 6))
-    _modal_btn.add_theme_stylebox_override("hover", _box(Color("#34b3a4"), 6, 6))
+    _style_button(_modal_btn, BRAND)
     _modal_cancel = _button(brow, "Скасувати", _close_modal)
     _modal_cancel.custom_minimum_size = Vector2(200, 42)
     _modal_cancel.add_theme_font_size_override("font_size", 16)
@@ -484,8 +572,7 @@ func _build_garage(theme: Theme) -> void:
     var close := _button(v, "Закрити", close_garage)
     close.custom_minimum_size = Vector2(200, 40)
     close.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-    close.add_theme_stylebox_override("normal", _box(Color("#2a9d8f"), 6, 6))
-    close.add_theme_stylebox_override("hover", _box(Color("#34b3a4"), 6, 6))
+    _style_button(close, BRAND)
 
 
 func open_garage() -> void:
@@ -610,10 +697,35 @@ func _extras(s: Dictionary) -> Array[String]:
 
 
 func _update_product_info() -> void:
-    if selected_product.is_empty():
-        _product_info.text = "Наведи на товар, щоб побачити деталі. Сірі товари потребують покращень у гаражі."
+    if _product_info == null:
+        return
+    var p := _hover_product if not _hover_product.is_empty() else selected_product
+    if p.is_empty():
+        _product_info.text = "Наведіть на товар, щоб побачити деталі."
+        _product_info.add_theme_color_override("font_color", MUTED)
+        return
+    var text := Catalog.describe(p)
+    var need := _product_block_reason(p)
+    if need != "":
+        text += "\nНедоступно: " + need
+        _product_info.add_theme_color_override("font_color", Color("#ffb347"))
     else:
-        _product_info.text = Catalog.describe(selected_product)
+        _product_info.add_theme_color_override("font_color", Color("#dfe5ee"))
+    _product_info.text = text
+
+
+## Чому товар зараз не можна взяти (порожньо — можна).
+func _product_block_reason(p: Dictionary) -> String:
+    var reasons: Array[String] = []
+    if p.get("cold", false) and not robot.has_thermo:
+        reasons.append("потрібен термобокс (гараж)")
+    if p.get("safe", false) and not robot.has_safe:
+        reasons.append("потрібен сейф (гараж)")
+    if float(p.get("weight", 0.0)) > robot.capacity_kg:
+        reasons.append("заважкий для цієї моделі")
+    if int(p.get("slots", 1)) > robot.max_slots:
+        reasons.append("не влазить у відсіки")
+    return ", ".join(reasons)
 
 
 func _show_modal(bbcode: String, button_text := "OK", on_ok := Callable(), cancel_text := "") -> void:
@@ -853,6 +965,8 @@ func _apply_speed() -> void:
 func _show_msg(t: String) -> void:
     _msg_label.text = t
     _msg_time = 4.0
+    if _toast != null:
+        _toast.visible = t != ""
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -908,14 +1022,71 @@ func _process(_delta: float) -> void:
 
 func _refresh_robot_status() -> void:
     _state_label.text = robot.status + ("   [ПАУЗА]" if _paused else "")
+    _state_dot.add_theme_color_override("font_color", _state_color())
     if robot.is_home() and not _cargo_state_ok():
         _refresh_cargo()
     _battery_bar.value = robot.battery
     var fill := _battery_bar.get_theme_stylebox("fill") as StyleBoxFlat
     fill.bg_color = Color("#2a9d8f") if robot.battery > 50 else (Color("#e9a23b") if robot.battery > 20 else Color("#e63946"))
+    _weight_bar.max_value = maxf(0.01, robot.capacity_kg)
+    _weight_bar.value = robot.load_kg()
+    _weight_text.text = "%.1f / %.0f кг" % [robot.load_kg(), robot.capacity_kg]
+    _slots_bar.max_value = maxi(1, robot.max_slots)
+    _slots_bar.value = robot.slots_used()
+    _slots_text.text = "%d / %d" % [robot.slots_used(), robot.max_slots]
     _load_label.text = "Вантаж: %.1f / %.0f кг   ·   відсіки: %d / %d" % [robot.load_kg(), robot.capacity_kg, robot.slots_used(), robot.max_slots]
-    _model_label.text = "Модель: " + robot.model_name
-    _money_label.text = "%d грн " % Garage.money
+    _model_label.text = "Модель: %s" % robot.model_name
+    _money_label.text = "%d грн" % Garage.money
+    _refresh_steps()
+
+
+func _state_color() -> Color:
+    if robot.is_stranded():
+        return Color("#ff6b6b")
+    if _paused:
+        return Color("#ffe066")
+    match robot.state:
+        Robot.State.AT_BASE:
+            return OK_GREEN
+        Robot.State.WAITING:
+            return Color("#ffd166")
+        Robot.State.CHARGING:
+            return Color("#9fd3f0")
+    return ACCENT
+
+
+## Кроки 1–2–3: виконаний — зелена галочка, поточний — помаранчевий, решта — сірі.
+func _refresh_steps() -> void:
+    if _step_badges.size() < 3:
+        return
+    var home := robot.is_home()
+    var done := [
+        not selected_houses.is_empty() or not robot.cargo.is_empty(),
+        not selected_product.is_empty() and (not robot.cargo.is_empty() or not selected_houses.is_empty()),
+        not robot.cargo.is_empty(),
+    ]
+    var current := -1
+    if home:
+        for i in 3:
+            if not done[i]:
+                current = i
+                break
+        if current == -1:
+            current = 2
+    for i in 3:
+        var badge := _step_badges[i]
+        var col := Color("#3a404c")
+        var txt := str(i + 1)
+        if not home:
+            col = Color("#3a404c")
+        elif i == current:
+            col = BRAND
+        elif done[i]:
+            col = OK_GREEN.darkened(0.15)
+            txt = "✓"
+        badge.text = txt
+        (badge.get_theme_stylebox("normal") as StyleBoxFlat).bg_color = col
+        _step_titles[i].add_theme_color_override("font_color", Color.WHITE if (home and i == current) else Color("#c4cad6"))
 
 
 func _refresh_product_availability() -> void:
@@ -929,21 +1100,36 @@ func _refresh_product_availability() -> void:
 func _refresh_address_selection() -> void:
     match selected_houses.size():
         0:
-            _addr_label.text = "Клікни на будинок на карті.\nCtrl + клік — обрати кілька адрес."
+            _addr_label.text = "Адресу ще не обрано — клікніть на будинок на карті."
+            _addr_label.add_theme_color_override("font_color", MUTED)
         1:
             _addr_label.text = selected_houses[0].address() + "\n" + (selected_houses[0].title if selected_houses[0].title != "" else selected_houses[0].kind_label())
+            _addr_label.add_theme_color_override("font_color", Color.WHITE)
         _:
             var names: Array[String] = []
             for i in mini(3, selected_houses.size()):
                 names.append(selected_houses[i].address())
             _addr_label.text = "Обрано адрес: %d\n%s%s" % [selected_houses.size(), "; ".join(names), "…" if selected_houses.size() > 3 else ""]
+            _addr_label.add_theme_color_override("font_color", Color.WHITE)
     _load_btn.text = "Завантажити на %d адрес  ↓" % selected_houses.size() if selected_houses.size() > 1 else "Завантажити в робота  ↓"
+    _load_btn.disabled = not robot.is_home()
+    _prep_box.visible = robot.is_home()
+    for c in _home_only:
+        c.visible = robot.is_home()
+    _start_btn.visible = robot.is_home()
+    if _step_hints.size() >= 3:
+        _step_hints[2].visible = robot.is_home()
+    if _step_titles.size() >= 3:
+        _step_titles[2].text = "Перевірте вантаж і відправте" if robot.is_home() else "Вантаж у рейсі"
+    if _cargo_title != null:
+        _cargo_title.text = "У роботі: %d замовл." % robot.cargo.size() if not robot.cargo.is_empty() else "Робот порожній — додайте хоча б одне замовлення"
 
 
 func _refresh_trip_controls() -> String:
     var start_block_reason := robot.can_start() if robot.is_home() and not robot.cargo.is_empty() else ""
-    _start_btn.disabled = not robot.is_home() or start_block_reason != ""
-    _start_btn.tooltip_text = start_block_reason
+    var empty := robot.is_home() and robot.cargo.is_empty()
+    _start_btn.disabled = not robot.is_home() or start_block_reason != "" or empty
+    _start_btn.tooltip_text = start_block_reason if start_block_reason != "" else ("Спершу завантажте хоча б одне замовлення" if empty else "Відправити робота розвозити замовлення (Пробіл)")
     _recall_btn.visible = robot.can_recall()
     _restart_btn.disabled = not robot.is_home()
     _update_alert()
@@ -975,6 +1161,9 @@ func _refresh_route_preview(start_block_reason: String) -> void:
         _plan_label.text = description
     elif not robot.is_home():
         _plan_label.text = "Рейс триває. Залишилось адрес: %d" % (robot.stops.size() + (0 if robot.going_home else 1))
+    elif robot.is_home() and robot.cargo.is_empty():
+        _plan_label.text = "Щоб відправити робота, завантажте хоча б одне замовлення (кроки 1–2)."
+        _plan_label.add_theme_color_override("font_color", MUTED)
     else:
         _plan_label.text = ""
 
@@ -991,10 +1180,13 @@ func _refresh_messages(elapsed: float) -> void:
         _msg_time -= elapsed
         if _msg_time <= 0.0:
             _msg_label.text = ""
+            if _toast != null:
+                _toast.visible = false
 
     if _log_version != GameLog.version:
         _log_version = GameLog.version
         _log.text = "\n".join(GameLog.lines)
+
 
 ## Реальний час між кадрами (не залежить від паузи та прискорення).
 func _real_delta() -> float:
@@ -1078,7 +1270,8 @@ func _label(parent: Node, text: String, size := 14) -> Label:
     var l := Label.new()
     l.text = text
     l.add_theme_font_size_override("font_size", size)
-    parent.add_child(l)
+    if parent != null:
+        parent.add_child(l)
     return l
 
 
@@ -1087,6 +1280,102 @@ func _section(parent: Node, text: String) -> void:
     parent.add_child(sep)
     var l := _label(parent, text.to_upper(), 12)
     l.add_theme_color_override("font_color", ACCENT)
+
+
+## Заголовок кроку: кружечок з номером (або ✓), назва і коротка підказка.
+func _step(parent: Node, n: int, title: String, hint: String) -> void:
+    var spacer := Control.new()
+    spacer.custom_minimum_size.y = 4
+    parent.add_child(spacer)
+    var row := HBoxContainer.new()
+    row.add_theme_constant_override("separation", 8)
+    parent.add_child(row)
+    var badge := Label.new()
+    badge.text = str(n)
+    badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+    badge.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+    badge.custom_minimum_size = Vector2(24, 24)
+    badge.add_theme_font_size_override("font_size", 14)
+    badge.add_theme_stylebox_override("normal", _box(Color("#3a404c"), 0, 12))
+    row.add_child(badge)
+    var t := _label(row, title, 16)
+    t.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    _step_badges.append(badge)
+    _step_titles.append(t)
+    var h := _label(parent, hint, 12)
+    h.add_theme_color_override("font_color", MUTED)
+    h.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+    _step_hints.append(h)
+
+
+## Розгортний розділ: кнопка-заголовок ховає й показує вміст.
+func _collapsible(parent: Node, title: String, body: Control, open: bool) -> void:
+    parent.add_child(HSeparator.new())
+    var head := Button.new()
+    head.flat = true
+    head.focus_mode = Control.FOCUS_NONE
+    head.alignment = HORIZONTAL_ALIGNMENT_LEFT
+    head.add_theme_font_size_override("font_size", 13)
+    head.add_theme_color_override("font_color", ACCENT)
+    head.add_theme_color_override("font_hover_color", ACCENT.lightened(0.3))
+    parent.add_child(head)
+    parent.add_child(body)
+    body.visible = open
+    var sync := func() -> void:
+        head.text = ("−  " if body.visible else "+  ") + title.to_upper()
+    sync.call()
+    head.pressed.connect(func() -> void:
+        body.visible = not body.visible
+        sync.call())
+
+
+## Смужка-індикатор з підписом зліва.
+func _meter(parent: Node, caption: String, col: Color, height := 14) -> ProgressBar:
+    var row := HBoxContainer.new()
+    row.add_theme_constant_override("separation", 8)
+    parent.add_child(row)
+    var c := _label(row, caption, 13)
+    c.custom_minimum_size.x = 62
+    c.add_theme_color_override("font_color", MUTED)
+    var bar := ProgressBar.new()
+    bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+    bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+    bar.custom_minimum_size.y = height
+    bar.show_percentage = false
+    bar.add_theme_stylebox_override("background", _box(Color("#323844"), 0, 5))
+    bar.add_theme_stylebox_override("fill", _box(col, 0, 5))
+    bar.add_theme_font_size_override("font_size", 12)
+    row.add_child(bar)
+    return bar
+
+
+func _meter_with_text(parent: Node, caption: String, col: Color) -> Array:
+    var bar := _meter(parent, caption, col)
+    var t := _label(bar.get_parent(), "", 13)
+    t.custom_minimum_size.x = 96
+    t.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+    return [bar, t]
+
+
+## Повідомлення поверх карти: помітне, зникає саме.
+func _build_toast(theme: Theme) -> void:
+    _toast = PanelContainer.new()
+    _toast.theme = theme
+    var style := _box(Color("#3b1d22"), 12, 10)
+    style.border_color = Color("#ff6b6b")
+    style.set_border_width_all(2)
+    style.shadow_color = Color(0, 0, 0, 0.4)
+    style.shadow_size = 8
+    _toast.add_theme_stylebox_override("panel", style)
+    _toast.position = Vector2(main.MAP_SCREEN.position.x + main.MAP_SCREEN.size.x * 0.5 - 300, 24)
+    _toast.custom_minimum_size = Vector2(600, 0)
+    _toast.mouse_filter = Control.MOUSE_FILTER_IGNORE
+    _toast.visible = false
+    add_child(_toast)
+    _msg_label = _label(_toast, "", 16)
+    _msg_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+    _msg_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+    _msg_label.add_theme_color_override("font_color", Color("#ffd6d6"))
 
 
 func _button(parent: Node, text: String, cb: Callable) -> Button:
@@ -1103,7 +1392,88 @@ func _box(col: Color, margin: float, radius := 8) -> StyleBoxFlat:
     s.bg_color = col
     s.set_corner_radius_all(radius)
     s.set_content_margin_all(margin)
+    s.anti_aliasing = true
     return s
+
+
+## Кнопка з власним кольором: звичайна, під курсором, натиснута, неактивна.
+func _style_button(b: Button, col: Color) -> void:
+    var normal := _box(col, 6, 8)
+    normal.content_margin_left = 12
+    normal.content_margin_right = 12
+    var hover := normal.duplicate() as StyleBoxFlat
+    hover.bg_color = col.lightened(0.12)
+    var pressed := normal.duplicate() as StyleBoxFlat
+    pressed.bg_color = col.darkened(0.2)
+    var disabled := normal.duplicate() as StyleBoxFlat
+    disabled.bg_color = Color("#343a45")
+    b.add_theme_stylebox_override("normal", normal)
+    b.add_theme_stylebox_override("hover", hover)
+    b.add_theme_stylebox_override("pressed", pressed)
+    b.add_theme_stylebox_override("hover_pressed", pressed)
+    b.add_theme_stylebox_override("disabled", disabled)
+    b.add_theme_color_override("font_color", Color.WHITE)
+    b.add_theme_color_override("font_hover_color", Color.WHITE)
+    b.add_theme_color_override("font_pressed_color", Color.WHITE)
+    b.add_theme_color_override("font_disabled_color", Color("#7d8593"))
+
+
+## Спільна тема: акуратні кнопки, прапорці, підказки й смуги прокрутки.
+func _make_theme() -> Theme:
+    var t := Theme.new()
+    t.default_font_size = 14
+    var normal := _box(Color("#2c323d"), 6, 7)
+    normal.content_margin_left = 10
+    normal.content_margin_right = 10
+    var hover := normal.duplicate() as StyleBoxFlat
+    hover.bg_color = Color("#3a4250")
+    var pressed := normal.duplicate() as StyleBoxFlat
+    pressed.bg_color = BRAND.darkened(0.25)
+    pressed.border_color = BRAND
+    pressed.set_border_width_all(1)
+    var disabled := normal.duplicate() as StyleBoxFlat
+    disabled.bg_color = Color("#23272f")
+    t.set_stylebox("normal", "Button", normal)
+    t.set_stylebox("hover", "Button", hover)
+    t.set_stylebox("pressed", "Button", pressed)
+    t.set_stylebox("hover_pressed", "Button", pressed)
+    t.set_stylebox("disabled", "Button", disabled)
+    t.set_stylebox("focus", "Button", StyleBoxEmpty.new())
+    t.set_color("font_color", "Button", Color("#e6ebf2"))
+    t.set_color("font_hover_color", "Button", Color.WHITE)
+    t.set_color("font_pressed_color", "Button", Color.WHITE)
+    t.set_color("font_hover_pressed_color", "Button", Color.WHITE)
+    t.set_color("font_disabled_color", "Button", Color("#6c7480"))
+    t.set_color("font_color", "Label", Color("#e6ebf2"))
+    # прапорці — без фону кнопки, лише галочка й текст
+    var cb_box := _box(Color(0, 0, 0, 0), 4, 6)
+    var cb_hover := _box(Color(1, 1, 1, 0.06), 4, 6)
+    for st in ["normal", "pressed", "disabled"]:
+        t.set_stylebox(st, "CheckBox", cb_box)
+    t.set_stylebox("hover", "CheckBox", cb_hover)
+    t.set_stylebox("hover_pressed", "CheckBox", cb_hover)
+    t.set_color("font_pressed_color", "CheckBox", Color("#e6ebf2"))
+    t.set_color("font_hover_pressed_color", "CheckBox", Color.WHITE)
+    var tip := _box(Color("#11141a"), 8, 6)
+    tip.border_color = Color("#3a4250")
+    tip.set_border_width_all(1)
+    t.set_stylebox("panel", "TooltipPanel", tip)
+    t.set_color("font_color", "TooltipLabel", Color("#e6ebf2"))
+    t.set_font_size("font_size", "TooltipLabel", 13)
+    var grab := _box(Color("#4a5262"), 0, 4)
+    var grab_hi := _box(Color("#5d6678"), 0, 4)
+    var track := _box(Color("#20242c"), 0, 4)
+    for sb in ["VScrollBar", "HScrollBar"]:
+        t.set_stylebox("scroll", sb, track)
+        t.set_stylebox("grabber", sb, grab)
+        t.set_stylebox("grabber_highlight", sb, grab_hi)
+        t.set_stylebox("grabber_pressed", sb, grab_hi)
+    var sep := StyleBoxLine.new()
+    sep.color = Color("#2f3540")
+    sep.thickness = 1
+    t.set_stylebox("separator", "HSeparator", sep)
+    t.set_constant("separation", "HSeparator", 10)
+    return t
 
 
 func _swatch(col: Color) -> ImageTexture:
